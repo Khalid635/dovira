@@ -21,8 +21,8 @@ See README.md for the full build commands (`build:win`, `build:mac`, `build:linu
 
 ## Code style
 
-- TypeScript, strict. `npm run build` runs the typecheck — it must pass with 0 errors.
-- ESLint must pass with 0 errors (`npx eslint .`), Prettier must be clean (`npx prettier --check .`).
+- TypeScript, strict. `npm run typecheck` must pass with 0 errors (it also runs as part of `npm run build`).
+- ESLint must pass with 0 errors (`npm run lint`), Prettier must be clean (`npx prettier --check .`; fix formatting with `npm run format`).
 - **Line endings are LF** in the repo (even on Windows). If your editor writes CRLF, the diff will be noisy — set it to LF.
 - New user-facing strings go in **both** `src/renderer/src/i18n/en.json` and `bn.json` (same keys, both languages).
 - Keep the main/renderer split clean: renderer talks to main only through the preload bridge (`window.dovira`), never directly.
@@ -31,18 +31,18 @@ See README.md for the full build commands (`build:win`, `build:mac`, `build:linu
 
 - Add or update the phase test report in `docs/` for user-visible changes (what you ran, what passed, what you could not verify).
 - Pure logic (the `src/main/smart/` modules especially) should be unit-testable standalone — no Electron imports in them.
-- Before opening a PR, run: `npx tsc --noEmit`, `npx eslint .`, `npx prettier --check .`.
+- Before opening a PR, run the full check: `npm test`, `npm run typecheck`, `npm run lint`, and `npx prettier --check .` — all four must pass.
 
 ## Pull requests
 
 1. Fork the repo, create a branch from `main` (`feat/...` or `fix/...`).
 2. Keep the PR focused — one feature or fix per PR.
 3. Describe what changed, how you tested it, and what you could **not** verify.
-4. A maintainer will review; be ready for a round or two of review comments.
+4. A maintainer will review within 48 hours; be ready for a round or two of review comments.
 
 ## Good first issues
 
-Look for issues labelled [`good first issue`](https://github.com/Khalid635/dovira/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) — they are small, well-scoped tasks, and a good way to learn the codebase. If you get stuck, ask in the issue; there are no silly questions.
+Look for issues labelled [`good first issue`](https://github.com/Khalid635/dovira/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) — they are small, well-scoped tasks, and a good way to learn the codebase. To pick one up, comment on the issue ("I'd like to work on this") so it can be assigned to you, then open a pull request that links it (`Fixes #123`). If you get stuck, ask in the issue; there are no silly questions, and a maintainer replies within 48 hours.
 
 ## Translating DOVIRA
 

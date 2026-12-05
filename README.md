@@ -164,9 +164,11 @@ No — and no app can. See [Limitations](#limitations-v143).
 
 ## Contributing
 
-Bug reports and feature requests: [open an issue](https://github.com/Khalid635/dovira/issues) — templates for bug reports and feature requests are ready, just fill them in. Never paste tokens, passwords or cookies in an issue.
+Contributions are welcome — from typo fixes to features. Start with [CONTRIBUTING.md](CONTRIBUTING.md) for setup, code style and the PR process. New to the codebase? Pick an issue labelled [`good first issue`](https://github.com/Khalid635/dovira/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) — they are small, well-scoped tasks with acceptance criteria spelled out.
 
-Pull requests are welcome. Please run `npm test` and `npm run build` before submitting. Tests live in `tests/` — 369 tests across 70 suites, all passing (`npm test`).
+Bug reports and feature requests: [open an issue](https://github.com/Khalid635/dovira/issues) — templates for bug reports and feature requests are ready, just fill them in. Never paste tokens, passwords or cookies in an issue. A maintainer reviews issues and pull requests within 48 hours.
+
+Please run `npm test` and `npm run build` before submitting. Tests live in `tests/` — 369 tests across 70 suites, all passing (`npm test`).
 
 ## Roadmap
 
