@@ -4,25 +4,56 @@
     <meta charset="utf-8" />
     <title>DOVIRA</title>
     <style>
-      body { width: 360px; margin: 0; padding: 12px; font-family: system-ui, sans-serif; background: #0f1115; color: #e7e9ee; font-size: 13px; }
+      body { width: 380px; margin: 0; padding: 12px; font-family: system-ui, sans-serif; background: #0f1115; color: #e7e9ee; font-size: 13px; }
       h1 { font-size: 15px; margin: 0 0 8px; }
       #status { padding: 8px; border-radius: 8px; background: #171a21; margin-bottom: 10px; }
       #status.ok { color: #22c55e; }
       #status.bad { color: #ef4444; }
+      .tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+      .tab { flex: 1; background: #171a21; color: #8b93a5; border: 1px solid #2a2f3a; border-radius: 8px; padding: 6px 4px; font-size: 12px; }
+      .tab.active { background: #5b8cff; color: #fff; border-color: #5b8cff; }
+      .pane { max-height: 380px; overflow-y: auto; }
       .row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid #2a2f3a; }
-      .row span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .row span { flex: 1; overflow: hidden; }
+      .row .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .row small { color: #8b93a5; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       button { cursor: pointer; border: 0; border-radius: 8px; background: #5b8cff; color: #fff; font-size: 12px; padding: 6px 10px; }
       button:disabled { opacity: 0.6; cursor: default; }
-      #empty { color: #8b93a5; padding: 12px 0; }
+      button.ghost { background: #1e222b; color: #e7e9ee; }
+      .empty { color: #8b93a5; padding: 12px 0; line-height: 1.5; }
+      .toolbar { display: flex; gap: 6px; padding: 6px 0; }
+      .toolbar button { flex: 1; }
+      input[type='checkbox'] { accent-color: #5b8cff; }
       a { color: #7aa2ff; }
     </style>
   </head>
   <body>
     <h1>DOVIRA</h1>
     <div id="status">Checking app…</div>
-    <div id="links"></div>
-    <div id="empty" hidden>No links on this page.</div>
+    <div class="tabs" role="tablist">
+      <button class="tab active" id="tab-tasks" type="button">Tasks</button>
+      <button class="tab" id="tab-resources" type="button">Resources</button>
+      <button class="tab" id="tab-images" type="button">Images</button>
+    </div>
+    <div class="pane" id="pane-tasks">
+      <div id="links"></div>
+      <div class="empty" id="empty-tasks" hidden>No links on this page. Open a page with links or a video, then try again.</div>
+    </div>
+    <div class="pane" id="pane-resources" hidden>
+      <div class="toolbar">
+        <button id="resources-download" type="button" disabled>Download selected</button>
+        <button id="resources-clear" type="button" class="ghost">Clear</button>
+      </div>
+      <div id="resources"></div>
+      <div class="empty" id="empty-resources" hidden></div>
+    </div>
+    <div class="pane" id="pane-images" hidden>
+      <div class="toolbar">
+        <button id="images-download" type="button" disabled>Download selected</button>
+      </div>
+      <div id="images"></div>
+      <div class="empty" id="empty-images" hidden>No images found on this page yet. Scroll or reload the page so images load.</div>
+    </div>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

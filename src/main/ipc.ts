@@ -455,6 +455,33 @@ export function registerIpc(deps: IpcDeps): void {
         ? queue.resolveNameConflict(id, choice, applyToAll === true)
         : { ok: false, resolved: 0, error: 'invalid' }
   )
+  // v1.7: torrent file selection (confirm/cancel/reopen). Inputs are
+  // validated strictly — indexes are positive integers, priorities
+  // are 'normal' | 'high' keyed by index strings.
+  ipcMain.handle(
+    'dovira:downloads:confirmTorrentSelection',
+    (_e, id: unknown, selected: unknown, priorities: unknown) => {
+      if (typeof id !== 'string' || !Array.isArray(selected)) {
+        return { ok: false, error: 'invalid' }
+      }
+      const sel = selected.filter(
+        (n): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0
+      )
+      const prio: Record<string, 'normal' | 'high'> = {}
+      if (priorities !== null && typeof priorities === 'object' && !Array.isArray(priorities)) {
+        for (const [k, v] of Object.entries(priorities as Record<string, unknown>)) {
+          if (/^\d+$/.test(k) && (v === 'normal' || v === 'high')) prio[k] = v
+        }
+      }
+      return queue.confirmTorrentSelection(id, sel, prio)
+    }
+  )
+  ipcMain.handle('dovira:downloads:cancelTorrentSelection', (_e, id: unknown) =>
+    typeof id === 'string' ? queue.cancelTorrentSelection(id) : false
+  )
+  ipcMain.handle('dovira:downloads:reopenTorrentSelection', (_e, id: unknown) =>
+    typeof id === 'string' ? queue.reopenTorrentSelection(id) : false
+  )
   ipcMain.handle('dovira:downloads:relink', (_e, id: unknown, url: unknown, force: unknown) =>
     typeof id === 'string' && typeof url === 'string'
       ? queue.relink(id, url, { force: force === true })

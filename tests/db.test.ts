@@ -53,7 +53,7 @@ describe('DoviraDb', () => {
     return id
   }
 
-  it('fresh db: migrations to v7, settings empty, subscriptions table works', () => {
+  it('fresh db: migrations to v8, settings empty, subscriptions table works', () => {
     assert.equal(db.getSetting('anything'), null)
     assert.deepEqual(db.listDownloads(), [])
     assert.deepEqual(db.listSubscriptions(), [])
@@ -62,7 +62,7 @@ describe('DoviraDb', () => {
       user_version: number
     }
     raw.close()
-    assert.equal(row.user_version, 7)
+    assert.equal(row.user_version, 8)
   })
 
   it('insert + get round-trip: defaults (engine aria2, sortOrder=createdAt, pinned false)', () => {
@@ -303,6 +303,39 @@ describe('DoviraDb', () => {
       db.listSubscriptions().map((s) => s.id),
       ['sub-2']
     )
+  })
+
+  it('v1.7 torrent columns round-trip (pending flag, files, selection JSON)', () => {
+    insertMinimal({ id: 'dl-torrent', url: 'magnet:?xt=urn:btih:abc' })
+    const files = [
+      { index: 1, path: 'Pack/movie.mp4', length: 1000, completedLength: 0 },
+      { index: 2, path: 'Pack/readme.txt', length: 200, completedLength: 0 }
+    ]
+    db.updateDownload('dl-torrent', {
+      torrentSelectionPending: true,
+      torrentFiles: JSON.stringify(files),
+      torrentSelection: JSON.stringify({
+        selected: [1],
+        priorities: { '1': 'high' },
+        expanded: false
+      })
+    })
+    const d = db.getDownload('dl-torrent')
+    assert.ok(d)
+    assert.equal(d.torrentSelectionPending, true)
+    assert.deepEqual(d.torrentFiles, files)
+    assert.deepEqual(d.torrentSelected, [1])
+    assert.deepEqual(d.torrentPriorities, { '1': 'high' })
+    assert.equal(d.torrentSelectionExpanded, false)
+    // Corrupt JSON falls back to empty selection, never throws.
+    const raw = new DatabaseSync(dbPath)
+    raw
+      .prepare("UPDATE downloads SET torrent_files = 'nope', torrent_selection = 'nah' WHERE id = 'dl-torrent'")
+      .run()
+    raw.close()
+    const d2 = db.getDownload('dl-torrent')
+    assert.deepEqual(d2?.torrentFiles, [])
+    assert.deepEqual(d2?.torrentSelected, [])
   })
 
   it('opening a v1 database migrates to v6 and leaves a .bak backup', () => {

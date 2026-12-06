@@ -78,7 +78,9 @@ export const DEFAULT_SETTINGS: Settings = {
   // yt-dlp impersonation off until the user opts in.
   mirrorRaceEnabled: true,
   mirrorTemplates: [],
-  ytdlpImpersonate: false
+  ytdlpImpersonate: false,
+  // v1.7: torrents open the file-selection dialog by default.
+  torrentStartImmediately: false
 }
 
 const COOKIE_BROWSERS = ['none', 'chrome', 'edge', 'firefox', 'brave'] as const
@@ -211,6 +213,7 @@ function normalizeSettings(next: Settings): Settings {
   next.mirrorRaceEnabled = next.mirrorRaceEnabled !== false
   next.mirrorTemplates = normalizeMirrorTemplates(next.mirrorTemplates)
   next.ytdlpImpersonate = next.ytdlpImpersonate === true
+  next.torrentStartImmediately = next.torrentStartImmediately === true
   return next
 }
 

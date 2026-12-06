@@ -90,6 +90,7 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
   const setDownloadConnections = useStore((s) => s.setDownloadConnections)
   const resolveNameConflict = useStore((s) => s.resolveNameConflict)
   const relinkDownload = useStore((s) => s.relinkDownload)
+  const reopenTorrentSelection = useStore((s) => s.reopenTorrentSelection)
   const [expected, setExpected] = useState('')
   const [checksum, setChecksum] = useState<FileChecksumResult | null>(null)
   const [checksumBusy, setChecksumBusy] = useState(false)
@@ -423,6 +424,51 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
                   <span className="badge badge-downloading">
                     {t('status.limited')} · {formatSpeed(effLimit * 1024)}
                   </span>
+                )}
+              </div>
+            )}
+            {isTorrent && d.torrentFiles.length > 0 && (
+              <div className="mt-3" data-testid="torrent-files-summary">
+                <div className="drawer-grid">
+                  <span>{t('drawer.torrentFiles')}</span>
+                  <span className="tabular-nums">
+                    {t('drawer.torrentFilesValue', {
+                      selected: d.torrentSelected.length,
+                      total: d.torrentFiles.length
+                    })}
+                  </span>
+                  <span>{t('drawer.peers')}</span>
+                  <span className="tabular-nums">{d.peers}</span>
+                  <span>{t('drawer.leechers')}</span>
+                  <span className="tabular-nums">{d.leechers}</span>
+                  <span>{t('drawer.uploadSpeed')}</span>
+                  <span className="tabular-nums">{formatSpeed(d.uploadSpeedBps)}</span>
+                  <span>{t('drawer.uploaded')}</span>
+                  <span className="tabular-nums">{formatBytes(d.uploadBytes)}</span>
+                  <span>{t('drawer.ratio')}</span>
+                  <span className="tabular-nums">{d.ratio.toFixed(2)}</span>
+                  <span>{t('drawer.fastestPeer')}</span>
+                  <span className="tabular-nums">
+                    ↓ {formatSpeed(d.topPeerDownBps)} · ↑ {formatSpeed(d.topPeerUpBps)}
+                  </span>
+                  <span>{t('drawer.dht')}</span>
+                  <span>
+                    {d.dhtEnabled === null
+                      ? t('drawer.dhtUnknown')
+                      : d.dhtEnabled
+                        ? t('drawer.dhtOn')
+                        : t('drawer.dhtOff')}
+                  </span>
+                </div>
+                {['queued', 'paused', 'failed'].includes(d.status) && (
+                  <button
+                    type="button"
+                    className="btn btn-sm mt-2"
+                    onClick={() => void reopenTorrentSelection(d.id)}
+                    data-testid="torrent-reopen-selection"
+                  >
+                    {t('drawer.changeSelection')}
+                  </button>
                 )}
               </div>
             )}

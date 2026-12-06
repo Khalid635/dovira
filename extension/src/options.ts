@@ -9,6 +9,7 @@ const DEFAULT_API_PORT = 17530
 const tokenEl = document.getElementById('token') as HTMLInputElement
 const portEl = document.getElementById('port') as HTMLInputElement
 const statusEl = document.getElementById('status') as HTMLDivElement
+const sniffingEl = document.getElementById('sniffing') as HTMLInputElement
 const saveBtn = document.getElementById('save') as HTMLButtonElement
 const testBtn = document.getElementById('test') as HTMLButtonElement
 
@@ -18,7 +19,8 @@ function setStatus(text: string, ok: boolean | null): void {
 }
 
 async function load(): Promise<void> {
-  const items = await chrome.storage.local.get(['token', 'port'])
+  const items = await chrome.storage.local.get(['token', 'port', 'sniffingEnabled'])
+  sniffingEl.checked = items['sniffingEnabled'] !== false
   // Next-level: one-click pairing — the app opens this page as
   // options.html?token=<token>. Pre-fill the token and auto-save it,
   // then strip it from the URL so it never lingers in history.
@@ -43,6 +45,7 @@ async function save(): Promise<void> {
   // saving must not overwrite them.
   await chrome.storage.local.set({
     token: tokenEl.value.trim(),
+    sniffingEnabled: sniffingEl.checked,
     port: Number.isFinite(port) && port > 0 && port <= 65535 ? Math.floor(port) : DEFAULT_API_PORT
   })
   setStatus('Saved.', true)

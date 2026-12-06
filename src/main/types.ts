@@ -101,7 +101,43 @@ export interface DownloadInfo {
   seeders: number
   /** Runtime only: auto-retries used so far this session. */
   retryCount: number
+  /**
+   * v1.7: torrent metadata is ready and the row waits for the user's
+   * file selection. The pump skips it (like nameConflict) until the
+   * selection dialog confirms. Persisted (DB migration v8).
+   */
+  torrentSelectionPending: boolean
+  /** v1.7: torrent file list from metadata (persisted as JSON). */
+  torrentFiles: TorrentFileInfo[]
+  /** v1.7: selected 1-based aria2 file indexes (persisted). */
+  torrentSelected: number[]
+  /** v1.7: per-index priority ('high' fetches first, staged). */
+  torrentPriorities: Record<string, TorrentPriority>
+  /** v1.7: staged priority widened to every selected file. */
+  torrentSelectionExpanded: boolean
+  /** Runtime only: swarm detail (aria2 tellStatus + getPeers). */
+  peers: number
+  leechers: number
+  uploadBytes: number
+  uploadSpeedBps: number
+  /** Upload/download ratio (0 until both sides moved bytes). */
+  ratio: number
+  /** DHT enabled per aria2 global options; null = unknown yet. */
+  dhtEnabled: boolean | null
+  /** Fastest connected peer's down/up speed (getPeers summary). */
+  topPeerDownBps: number
+  topPeerUpBps: number
 }
+
+/** v1.7: one file inside a torrent (aria2 1-based index). */
+export interface TorrentFileInfo {
+  index: number
+  path: string
+  length: number
+  completedLength: number
+}
+
+export type TorrentPriority = 'normal' | 'high'
 
 export type CookieBrowser = 'none' | 'chrome' | 'edge' | 'firefox' | 'brave'
 export type SchedulerAction = 'none' | 'shutdown' | 'sleep'
@@ -211,6 +247,12 @@ export interface Settings {
    * only when the bundled yt-dlp reports curl_cffi targets.
    */
   ytdlpImpersonate: boolean
+  /**
+   * v1.7: start torrents immediately with every file selected instead
+   * of opening the file-selection dialog. Default OFF — the dialog is
+   * the point of the batch.
+   */
+  torrentStartImmediately: boolean
 }
 
 /** v1.6: yt-dlp impersonation support, shown in Settings > Engines. */
@@ -280,6 +322,21 @@ export interface ProgressEvent {
   pieceLength?: number
   connections?: number
   seeders?: number
+  /** v1.7: swarm detail for torrent rows. */
+  peers?: number
+  leechers?: number
+  uploadBytes?: number
+  uploadSpeedBps?: number
+  ratio?: number
+  dhtEnabled?: boolean | null
+  topPeerDownBps?: number
+  topPeerUpBps?: number
+  /** v1.7: torrent selection state rides along so the dialog opens live. */
+  torrentSelectionPending?: boolean
+  torrentFiles?: TorrentFileInfo[]
+  torrentSelected?: number[]
+  torrentPriorities?: Record<string, TorrentPriority>
+  torrentSelectionExpanded?: boolean
 }
 
 /** v1.5: result of a user-triggered SHA-256 verification of a completed file. */
@@ -307,6 +364,12 @@ export interface StatusEvent {
   conflictExistingSize?: number | null
   conflictExistingAt?: number | null
   conflictOwnedLive?: boolean
+  /** v1.7: torrent selection state (dialog opens when pending flips true). */
+  torrentSelectionPending?: boolean
+  torrentFiles?: TorrentFileInfo[]
+  torrentSelected?: number[]
+  torrentPriorities?: Record<string, TorrentPriority>
+  torrentSelectionExpanded?: boolean
 }
 
 /** v1.6: the user's answer to a name conflict. */
@@ -426,7 +489,7 @@ export interface FetchInfoResult {
   info?: VideoInfo
   plainFile?: PlainFileInfo
   playlist?: PlaylistInfo
-  torrent?: { name: string }
+  torrent?: { name: string; totalBytes?: number; fileCount?: number }
   error?: string
   /** v0.6.1: raw failure detail (yt-dlp stderr excerpt) — shown in the dialog. */
   errorDetail?: string

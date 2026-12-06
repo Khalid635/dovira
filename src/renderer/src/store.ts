@@ -18,6 +18,7 @@ import type {
   Subscription,
   SubscriptionVideo,
   ToastEvent,
+  TorrentPriority,
   VideoInfo
 } from '../../main/types.ts'
 import { t, type Language } from './i18n'
@@ -107,7 +108,7 @@ interface Store {
   /** Phase 4: a playlist/channel fetch result (dialog shows the entry list). */
   dialogPlaylist: PlaylistInfo | null
   /** Phase 4: a magnet/.torrent fetch result (dialog shows name + note). */
-  dialogTorrent: { name: string } | null
+  dialogTorrent: { name: string; totalBytes?: number; fileCount?: number } | null
   dialogError: string | null
   /** Raw IPC error text — shown in the dialog in dev only, never the user-facing message. */
   dialogErrorDetail: string | null
@@ -136,6 +137,14 @@ interface Store {
     applyToAll: boolean
   ) => Promise<{ ok: boolean; resolved: number; error?: string }>
   relinkDownload: (id: string, url: string, force?: boolean) => Promise<RelinkResult>
+  // v1.7: torrent file selection.
+  confirmTorrentSelection: (
+    id: string,
+    selected: number[],
+    priorities: Record<string, TorrentPriority>
+  ) => Promise<{ ok: boolean; error?: string }>
+  cancelTorrentSelection: (id: string) => Promise<boolean>
+  reopenTorrentSelection: (id: string) => Promise<boolean>
   fetchInfo: (url: string, force?: boolean) => Promise<void>
   addWithOptions: (opts: AddOptions) => Promise<{
     ok: boolean
@@ -348,7 +357,23 @@ export const useStore = create<Store>()((set, get) => ({
                 numPieces: p.numPieces ?? d.numPieces,
                 pieceLength: p.pieceLength ?? d.pieceLength,
                 connections: p.connections ?? d.connections,
-                seeders: p.seeders ?? d.seeders
+                seeders: p.seeders ?? d.seeders,
+                // v1.7: swarm detail + torrent selection ride progress.
+                peers: p.peers ?? d.peers,
+                leechers: p.leechers ?? d.leechers,
+                uploadBytes: p.uploadBytes ?? d.uploadBytes,
+                uploadSpeedBps: p.uploadSpeedBps ?? d.uploadSpeedBps,
+                ratio: p.ratio ?? d.ratio,
+                dhtEnabled: p.dhtEnabled !== undefined ? p.dhtEnabled : d.dhtEnabled,
+                topPeerDownBps: p.topPeerDownBps ?? d.topPeerDownBps,
+                topPeerUpBps: p.topPeerUpBps ?? d.topPeerUpBps,
+                torrentSelectionPending:
+                  p.torrentSelectionPending ?? d.torrentSelectionPending,
+                torrentFiles: p.torrentFiles ?? d.torrentFiles,
+                torrentSelected: p.torrentSelected ?? d.torrentSelected,
+                torrentPriorities: p.torrentPriorities ?? d.torrentPriorities,
+                torrentSelectionExpanded:
+                  p.torrentSelectionExpanded ?? d.torrentSelectionExpanded
               }
             : d
         )
@@ -387,7 +412,16 @@ export const useStore = create<Store>()((set, get) => ({
                   ev.conflictExistingAt !== undefined
                     ? ev.conflictExistingAt
                     : d.conflictExistingAt,
-                conflictOwnedLive: ev.conflictOwnedLive ?? d.conflictOwnedLive
+                conflictOwnedLive: ev.conflictOwnedLive ?? d.conflictOwnedLive,
+                // v1.7: selection state rides the status event so the
+                // dialog opens the moment metadata lands.
+                torrentSelectionPending:
+                  ev.torrentSelectionPending ?? d.torrentSelectionPending,
+                torrentFiles: ev.torrentFiles ?? d.torrentFiles,
+                torrentSelected: ev.torrentSelected ?? d.torrentSelected,
+                torrentPriorities: ev.torrentPriorities ?? d.torrentPriorities,
+                torrentSelectionExpanded:
+                  ev.torrentSelectionExpanded ?? d.torrentSelectionExpanded
               }
             : d
         ),
@@ -836,6 +870,36 @@ export const useStore = create<Store>()((set, get) => ({
       return res
     } catch {
       return { ok: false, resolved: 0, error: 'bridge' }
+    }
+  },
+
+  confirmTorrentSelection: async (id, selected, priorities) => {
+    try {
+      const res = await window.dovira.confirmTorrentSelection(id, selected, priorities)
+      await get().refresh()
+      return res
+    } catch {
+      return { ok: false, error: 'bridge' }
+    }
+  },
+
+  cancelTorrentSelection: async (id) => {
+    try {
+      const ok = await window.dovira.cancelTorrentSelection(id)
+      await get().refresh()
+      return ok
+    } catch {
+      return false
+    }
+  },
+
+  reopenTorrentSelection: async (id) => {
+    try {
+      const ok = await window.dovira.reopenTorrentSelection(id)
+      await get().refresh()
+      return ok
+    } catch {
+      return false
     }
   },
 

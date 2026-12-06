@@ -391,6 +391,22 @@ export default function SettingsPage(): React.JSX.Element {
             </label>
           </div>
 
+          {/* v1.7: torrents open the file-selection dialog by default. */}
+          <div className="settings-field">
+            <label className="selection-check">
+              <input
+                type="checkbox"
+                checked={settings.torrentStartImmediately}
+                onChange={(e) => set({ torrentStartImmediately: e.target.checked })}
+                data-testid="settings-torrent-immediate"
+              />
+              <span>{t('settings.torrentStartImmediately')}</span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">
+              {t('settings.torrentStartImmediatelyHint')}
+            </p>
+          </div>
+
           {/* Phase 7: speed-limit presets + custom value (was a bare number input). */}
           <div className="settings-field">
             <span className="mb-1 block text-[13px] text-[var(--muted)]">

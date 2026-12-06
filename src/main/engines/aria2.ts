@@ -30,6 +30,21 @@ export interface Aria2Status {
     completedLength: string
     uris: Array<{ uri: string; status: string }>
   }>
+  /** v1.7: uploaded bytes so far (ratio = uploadLength / completedLength). */
+  uploadLength?: string
+}
+
+/** v1.7: one connected peer from aria2.getPeers. */
+export interface Aria2Peer {
+  peerId: string
+  ip: string
+  port: string
+  bitfield: string
+  amChoking: string
+  peerChoking: string
+  downloadSpeed: string
+  uploadSpeed: string
+  seeder: string
 }
 
 interface RpcReply<T> {
@@ -228,6 +243,16 @@ export class Aria2Manager {
 
   async tellStatus(gid: string): Promise<Aria2Status> {
     return this.rpc<Aria2Status>('aria2.tellStatus', [gid])
+  }
+
+  /** v1.7: connected peers for a torrent gid (swarm detail). */
+  async getPeers(gid: string): Promise<Aria2Peer[]> {
+    return this.rpc<Aria2Peer[]>('aria2.getPeers', [gid])
+  }
+
+  /** v1.7: global options (DHT on/off for the swarm line). */
+  async getGlobalOption(): Promise<Record<string, string>> {
+    return this.rpc<Record<string, string>>('aria2.getGlobalOption')
   }
 
   async pause(gid: string): Promise<string> {

@@ -15,30 +15,38 @@
   },
   "content_scripts": [
     {
-      "js": ["content.js"],
-      "matches": ["<all_urls>"],
+      "js": [
+        "content.js"
+      ],
+      "matches": [
+        "<all_urls>"
+      ],
       "run_at": "document_idle"
     }
   ],
-  "description": "Send links and videos to the DOVIRA desktop app. The app must be running on this PC.",
-  "host_permissions": ["<all_urls>"],
+  "description": "Send links, videos, and detected page media to the DOVIRA desktop app. The app must be running on this PC.",
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "icons": {
     "128": "icons/icon.png",
     "16": "icons/icon.png",
     "48": "icons/icon.png"
   },
   "manifest_version": 3,
-  "name": "DOVIRA — Download with DOVIRA",
+  "name": "DOVIRA \u2014 Download with DOVIRA",
   "options_page": "options.html",
   "permissions": [
+    "activeTab",
     "alarms",
     "contextMenus",
     "cookies",
     "downloads",
     "notifications",
+    "scripting",
     "storage",
-    "activeTab",
-    "scripting"
+    "tabs",
+    "webRequest"
   ],
-  "version": "1.6.0"
+  "version": "1.7.0"
 }

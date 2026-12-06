@@ -1676,6 +1676,14 @@ export default function AddDownloadDialog(): React.JSX.Element {
             <div className="truncate font-medium" title={dialogTorrent.name}>
               {dialogTorrent.name}
             </div>
+            {dialogTorrent.fileCount !== undefined && dialogTorrent.totalBytes !== undefined && (
+              <div className="text-[var(--muted)] tabular-nums">
+                {t('dialog.torrentMeta', {
+                  files: dialogTorrent.fileCount,
+                  size: formatBytes(dialogTorrent.totalBytes)
+                })}
+              </div>
+            )}
             <div className="text-[var(--muted)]">{t('dialog.torrentNote')}</div>
           </div>
         )}

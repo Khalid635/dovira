@@ -40,6 +40,9 @@ interface DownloadRow {
   sha256_checked_at: number | null
   name_conflict: number
   connections_override: number
+  torrent_selection_pending: number
+  torrent_files: string | null
+  torrent_selection: string | null
   created_at: number
   started_at: number | null
   completed_at: number | null
@@ -87,6 +90,10 @@ export interface DownloadInsert {
   /** v1.6: unresolved name conflict + per-task connection tuner. */
   nameConflict?: boolean
   connectionsOverride?: number
+  /** v1.7: torrent file-selection state (JSON in the DB). */
+  torrentSelectionPending?: boolean
+  torrentFiles?: string | null
+  torrentSelection?: string | null
   createdAt: number
   startedAt?: number | null
   completedAt?: number | null
@@ -122,6 +129,10 @@ export interface DownloadPatch {
   /** v1.6: unresolved name conflict + per-task connection tuner. */
   nameConflict?: boolean
   connectionsOverride?: number
+  /** v1.7: torrent file-selection state (JSON strings in the DB). */
+  torrentSelectionPending?: boolean
+  torrentFiles?: string | null
+  torrentSelection?: string | null
 }
 
 /**
@@ -226,6 +237,17 @@ const MIGRATIONS: { version: number; sql: string }[] = [
       ALTER TABLE downloads ADD COLUMN name_conflict INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE downloads ADD COLUMN connections_override INTEGER NOT NULL DEFAULT 0;
     `
+  },
+  {
+    // v1.7 (Sniffing+Torrent): torrent file-selection state — pending
+    // flag (the row waits for the dialog across restarts), the parsed
+    // file list, and the chosen selection + priorities (JSON).
+    version: 8,
+    sql: `
+      ALTER TABLE downloads ADD COLUMN torrent_selection_pending INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE downloads ADD COLUMN torrent_files TEXT;
+      ALTER TABLE downloads ADD COLUMN torrent_selection TEXT;
+    `
   }
 ]
 
@@ -273,7 +295,60 @@ function rowToInfo(row: DownloadRow): DownloadInfo {
     pieceLength: 0,
     connections: 0,
     seeders: 0,
-    retryCount: 0
+    retryCount: 0,
+    torrentSelectionPending: row.torrent_selection_pending === 1,
+    torrentFiles: parseTorrentFiles(row.torrent_files),
+    ...parseTorrentSelection(row.torrent_selection),
+    peers: 0,
+    leechers: 0,
+    uploadBytes: 0,
+    uploadSpeedBps: 0,
+    ratio: 0,
+    dhtEnabled: null,
+    topPeerDownBps: 0,
+    topPeerUpBps: 0
+  }
+}
+
+function parseTorrentFiles(json: string | null): DownloadInfo['torrentFiles'] {
+  if (!json) return []
+  try {
+    const v: unknown = JSON.parse(json)
+    if (!Array.isArray(v)) return []
+    return v.filter(
+      (f): f is DownloadInfo['torrentFiles'][number] =>
+        typeof f === 'object' && f !== null && typeof (f as { index?: unknown }).index === 'number'
+    )
+  } catch {
+    return []
+  }
+}
+
+function parseTorrentSelection(json: string | null): {
+  torrentSelected: number[]
+  torrentPriorities: Record<string, 'normal' | 'high'>
+  torrentSelectionExpanded: boolean
+} {
+  const empty = { torrentSelected: [], torrentPriorities: {}, torrentSelectionExpanded: true }
+  if (!json) return empty
+  try {
+    const v = JSON.parse(json) as {
+      selected?: unknown
+      priorities?: unknown
+      expanded?: unknown
+    }
+    const selected = Array.isArray(v.selected)
+      ? v.selected.filter((i): i is number => typeof i === 'number')
+      : []
+    const priorities: Record<string, 'normal' | 'high'> = {}
+    if (typeof v.priorities === 'object' && v.priorities !== null) {
+      for (const [k, val] of Object.entries(v.priorities as Record<string, unknown>)) {
+        if (val === 'high') priorities[k] = 'high'
+      }
+    }
+    return { torrentSelected: selected, torrentPriorities: priorities, torrentSelectionExpanded: v.expanded !== false }
+  } catch {
+    return empty
   }
 }
 
@@ -347,8 +422,9 @@ export class DoviraDb {
            total_bytes, done_bytes, error_code, error_message, thumbnail_url,
            site, remote_id, engine, engine_ref, format_id, format_string,
            ytdlp_state, sort_order, speed_limit_kbps, pinned, created_at, started_at, completed_at,
-           category, sha256, sha256_checked_at, name_conflict, connections_override)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           category, sha256, sha256_checked_at, name_conflict, connections_override,
+           torrent_selection_pending, torrent_files, torrent_selection)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         d.id,
@@ -381,7 +457,10 @@ export class DoviraDb {
         null,
         null,
         d.nameConflict ? 1 : 0,
-        d.connectionsOverride ?? 0
+        d.connectionsOverride ?? 0,
+        d.torrentSelectionPending ? 1 : 0,
+        d.torrentFiles ?? null,
+        d.torrentSelection ?? null
       )
   }
 
@@ -413,14 +492,17 @@ export class DoviraDb {
       ['sha256', 'sha256'],
       ['sha256CheckedAt', 'sha256_checked_at'],
       ['nameConflict', 'name_conflict'],
-      ['connectionsOverride', 'connections_override']
+      ['connectionsOverride', 'connections_override'],
+      ['torrentSelectionPending', 'torrent_selection_pending'],
+      ['torrentFiles', 'torrent_files'],
+      ['torrentSelection', 'torrent_selection']
     ]
     for (const [key, col] of map) {
       if (patch[key] !== undefined) {
         sets.push(`${col} = ?`)
         // pinned/nameConflict are booleans in the patch, 0/1 in the DB.
         values.push(
-          key === 'pinned' || key === 'nameConflict'
+          key === 'pinned' || key === 'nameConflict' || key === 'torrentSelectionPending'
             ? (patch[key] as boolean)
               ? 1
               : 0

@@ -235,19 +235,24 @@ async function sendToApp(url: string, referer?: string, direct = false): Promise
 }
 
 // Right-click menu: link + video/page. Created once on install.
+// (Guarded: some Chromium embedders lack contextMenus/downloads —
+// an unguarded top-level access would kill the whole worker.)
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: 'dovira-download-link',
-      title: 'Download with DOVIRA',
-      contexts: ['link']
+  const menus = chrome.contextMenus
+  if (menus) {
+    menus.removeAll(() => {
+      menus.create({
+        id: 'dovira-download-link',
+        title: 'Download with DOVIRA',
+        contexts: ['link']
+      })
+      menus.create({
+        id: 'dovira-download-page',
+        title: 'Download this page with DOVIRA',
+        contexts: ['page', 'video']
+      })
     })
-    chrome.contextMenus.create({
-      id: 'dovira-download-page',
-      title: 'Download this page with DOVIRA',
-      contexts: ['page', 'video']
-    })
-  })
+  }
   // v1.2.0: check in with the app every minute (status + behaviour sync).
   chrome.alarms.create('dovira-sync', { periodInMinutes: 1 })
   void pingAndSync()
@@ -262,7 +267,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   void pingAndSync()
 })
 
-chrome.contextMenus.onClicked.addListener((info) => {
+chrome.contextMenus?.onClicked.addListener((info) => {
   const url = info.linkUrl ?? info.srcUrl ?? info.pageUrl
   if (!url || !isSupportedUrl(url)) return
   void (async () => {
@@ -290,6 +295,43 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .catch(() => sendResponse({ ok: false, error: 'failed' }))
     return true // async response
   }
+  if (msg.type === 'dovira-get-resources') {
+    const tabId = (msg as { tabId?: unknown }).tabId
+    void (async () => {
+      try {
+        const resources = typeof tabId === 'number' ? await loadSniffed(tabId) : []
+        sendResponse({ ok: true, resources, sniffingEnabled })
+      } catch {
+        sendResponse({ ok: false, resources: [], sniffingEnabled })
+      }
+    })()
+    return true // async response
+  }
+  if (msg.type === 'dovira-download-resources') {
+    const m = msg as { urls?: unknown; referer?: unknown }
+    const urls = Array.isArray(m.urls)
+      ? m.urls.filter((u): u is string => typeof u === 'string' && isSupportedUrl(u))
+      : []
+    void (async () => {
+      let sent = 0
+      let failed = 0
+      for (const url of urls.slice(0, 20)) {
+        const r = await sendToApp(url, typeof m.referer === 'string' ? m.referer : undefined)
+        if (r.ok) sent++
+        else failed++
+      }
+      sendResponse({ ok: failed === 0, sent, failed })
+    })()
+    return true // async response
+  }
+  if (msg.type === 'dovira-clear-resources') {
+    const tabId = (msg as { tabId?: unknown }).tabId
+    void (async () => {
+      if (typeof tabId === 'number') await clearSniffed(tabId)
+      sendResponse({ ok: true })
+    })()
+    return true // async response
+  }
   if (msg.type === 'dovira-ping') {
     // Fix 2(b): same never-lose-the-reply rule as above — the popup /
     // options page waits on this response to clear its status.
@@ -309,12 +351,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 // Optional intercept (OFF by default — see options): cancel the browser's
 // own download and send the URL to the app instead.
-chrome.downloads.onCreated.addListener((item) => {
+chrome.downloads?.onCreated.addListener((item) => {
   void (async () => {
     const settings = await loadSettings()
     if (!settings.interceptDownloads) return
     if (!isSupportedUrl(item.url)) return
-    chrome.downloads.cancel(item.id, () => {
+    chrome.downloads?.cancel(item.id, () => {
       // Callback form: works in Chrome and Firefox alike; a failure
       // (already finished) just means there is nothing to cancel.
       void chrome.runtime.lastError
@@ -324,4 +366,210 @@ chrome.downloads.onCreated.addListener((item) => {
       await notify('Sent to DOVIRA', 'The browser download was moved to the app.')
     }
   })()
+})
+
+
+// --- v1.7: media sniffing -------------------------------------------
+// Observe media responses per tab (webRequest, non-blocking) so the
+// popup can list downloadable video/audio/HLS/DASH/images. Local-only:
+// the list lives in memory + session storage, nothing is sent
+// anywhere except a download the user explicitly sends to DOVIRA.
+// classifyResource below is a minimal copy of lib.ts (self-contained
+// worker); lib.ts is the source of truth — keep them in sync.
+
+type SniffKind = 'video' | 'audio' | 'hls' | 'dash' | 'image' | 'subtitle' | 'segment'
+
+interface SniffedResource {
+  url: string
+  kind: SniffKind
+  contentType: string | null
+  size: number | null
+  firstSeenAt: number
+  lastSeenAt: number
+}
+
+const MAX_SNIFFED_PER_TAB = 100
+const sniffedByTab = new Map<number, SniffedResource[]>()
+let sniffingEnabled = true
+
+const SNIFF_VIDEO = new Set(['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'flv', 'wmv', '3gp', 'mpg', 'mpeg'])
+const SNIFF_AUDIO = new Set(['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac'])
+const SNIFF_IMAGE = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'bmp'])
+const SNIFF_SUB = new Set(['vtt', 'srt', 'ass', 'ttml'])
+const SNIFF_SEG = new Set(['ts', 'm4s', 'cmfv', 'cmfa', 'm2ts'])
+const SNIFF_SEG_NAME = /(seg|segment|chunk|frag|fragment|part)[-_.]?\d+/i
+
+function classifyResource(
+  url: string,
+  contentType: string | null,
+  size: number | null
+): SniffKind | null {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return null
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+  const segName = u.pathname.split('/').pop() ?? ''
+  const dot = segName.lastIndexOf('.')
+  const ext = dot > 0 ? segName.slice(dot + 1).toLowerCase() : ''
+  const ct = (contentType ?? '').toLowerCase()
+  // Manifests/subtitles are tiny by nature — no noise floor for them.
+  if (ext === 'm3u8' || ct.includes('mpegurl')) return 'hls'
+  if (ext === 'mpd' || ct.includes('dash+xml')) return 'dash'
+  if (SNIFF_SUB.has(ext) || ct.includes('text/vtt')) return 'subtitle'
+  if (size !== null && size < 2048) return null
+  if (SNIFF_SEG.has(ext) || ct.includes('video/mp2t')) return 'segment'
+  if (SNIFF_VIDEO.has(ext) || SNIFF_AUDIO.has(ext)) {
+    if (SNIFF_SEG_NAME.test(segName)) return 'segment'
+    return SNIFF_VIDEO.has(ext) ? 'video' : 'audio'
+  }
+  if (SNIFF_IMAGE.has(ext) || ct.startsWith('image/')) return 'image'
+  if (ct.startsWith('video/')) return 'video'
+  if (ct.startsWith('audio/')) return 'audio'
+  return null
+}
+
+function sniffSessionKey(tabId: number): string {
+  return `sniff:${tabId}`
+}
+
+async function loadSniffed(tabId: number): Promise<SniffedResource[]> {
+  const cached = sniffedByTab.get(tabId)
+  if (cached) return cached
+  let list: SniffedResource[] = []
+  try {
+    const items = await chrome.storage.session.get(sniffSessionKey(tabId))
+    const raw = items[sniffSessionKey(tabId)]
+    if (Array.isArray(raw)) list = raw as SniffedResource[]
+  } catch {
+    // Session storage unavailable (older Firefox) — memory only.
+  }
+  sniffedByTab.set(tabId, list)
+  return list
+}
+
+async function saveSniffed(tabId: number, list: SniffedResource[]): Promise<void> {
+  sniffedByTab.set(tabId, list)
+  try {
+    await chrome.storage.session.set({ [sniffSessionKey(tabId)]: list })
+  } catch {
+    // Memory copy still serves this worker's lifetime.
+  }
+  const count = list.filter((r) => r.kind !== 'segment' && r.kind !== 'image').length
+  try {
+    await chrome.action.setBadgeText({ tabId, text: count > 0 ? String(count) : '' })
+    if (count > 0) await chrome.action.setBadgeBackgroundColor({ tabId, color: '#22c55e' })
+  } catch {
+    // Tab may already be gone.
+  }
+}
+
+async function clearSniffed(tabId: number): Promise<void> {
+  sniffedByTab.delete(tabId)
+  try {
+    await chrome.storage.session.remove(sniffSessionKey(tabId))
+  } catch {
+    // Best-effort.
+  }
+  try {
+    await chrome.action.setBadgeText({ tabId, text: '' })
+  } catch {
+    // Tab gone — nothing to clear.
+  }
+}
+
+function headerValue(headers: ChromeResponseHeader[] | undefined, name: string): string | null {
+  if (!headers) return null
+  const h = headers.find((x) => x.name.toLowerCase() === name)
+  return h?.value ?? null
+}
+
+function responseSize(headers: ChromeResponseHeader[] | undefined): number | null {
+  const range = headerValue(headers, 'content-range')
+  const total = range ? /\/(\d+)\s*$/.exec(range) : null
+  if (total) return Number(total[1])
+  const len = headerValue(headers, 'content-length')
+  const n = len ? Number(len) : NaN
+  return Number.isFinite(n) && n >= 0 ? n : null
+}
+
+async function refreshSniffingFlag(): Promise<void> {
+  try {
+    const items = await chrome.storage.local.get(['sniffingEnabled'])
+    sniffingEnabled = items['sniffingEnabled'] !== false
+  } catch {
+    sniffingEnabled = true
+  }
+}
+
+void refreshSniffingFlag()
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return
+  const change = changes['sniffingEnabled']
+  if (!change) return
+  sniffingEnabled = change.newValue !== false
+  if (!sniffingEnabled) {
+    // Turning sniffing off drops what was collected — off means off.
+    for (const tabId of [...sniffedByTab.keys()]) void clearSniffed(tabId)
+  }
+})
+
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (!sniffingEnabled) return
+    if (details.tabId < 0 || details.method !== 'GET') return
+    if (details.statusCode !== 200 && details.statusCode !== 206) return
+    if (details.type === 'main_frame') {
+      // A fresh page load starts a fresh list.
+      void clearSniffed(details.tabId)
+      return
+    }
+    const contentType = headerValue(details.responseHeaders, 'content-type')
+    const size = responseSize(details.responseHeaders)
+    const kind = classifyResource(details.url, contentType, size)
+    if (!kind) return
+    void (async () => {
+      const now = Date.now()
+      const list = await loadSniffed(details.tabId)
+      const existing = list.find((r) => r.url === details.url)
+      if (existing) {
+        existing.lastSeenAt = now
+        if (existing.size === null) existing.size = size
+        await saveSniffed(details.tabId, list)
+        return
+      }
+      const next: SniffedResource = {
+        url: details.url,
+        kind,
+        contentType,
+        size,
+        firstSeenAt: now,
+        lastSeenAt: now
+      }
+      const out = [...list, next]
+      if (out.length > MAX_SNIFFED_PER_TAB) {
+        const rank = (k: SniffKind): number =>
+          k === 'hls' || k === 'dash' ? 0 : k === 'segment' ? 3 : k === 'image' ? 2 : 1
+        out.sort((a, b) => rank(a.kind) - rank(b.kind) || a.firstSeenAt - b.firstSeenAt)
+        out.splice(MAX_SNIFFED_PER_TAB)
+        out.sort((a, b) => a.firstSeenAt - b.firstSeenAt)
+      }
+      await saveSniffed(details.tabId, out)
+    })()
+  },
+  { urls: ['<all_urls>'] },
+  ['responseHeaders']
+)
+
+// SPA navigations do not fire main_frame webRequest — a URL change
+// on the tab clears the list too.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (typeof changeInfo.url === 'string') void clearSniffed(tabId)
+})
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void clearSniffed(tabId)
 })

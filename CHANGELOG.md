@@ -2,6 +2,17 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
+## [1.7.0] - Unreleased
+
+### Added
+
+- Torrent file selection: adding a magnet or .torrent now fetches its metadata first and opens a file-tree dialog — pick which files to download, see sizes and the total selected size, select all/none or videos only, and mark files High priority (high-priority files download first, then the rest; aria2 has no per-file priority, so DOVIRA stages the selection). Dropped .torrent files open the dialog too. Settings > General has "Start torrents immediately" to skip it. The selection survives restarts, and queued/paused torrents can change it from the drawer.
+- Swarm detail in the drawer for torrents: peers, seeders/leechers, fastest peer speeds, uploaded bytes and ratio, and DHT status, refreshed while the torrent runs.
+- Extension media sniffing: the browser extension now detects media pages load (video/audio files, HLS/DASH streams with segments folded into their manifest, subtitles, images) and lists it in the popup's new Resources and Images tabs with checkbox selection and a per-tab badge count. Sniffing is local-only and can be turned off in the extension Options; see extension/README.md for permissions and limits.
+- The Add dialog shows a torrent's real file count and total size when its metadata can be read upfront.
+
+The sniffing and torrent-selection patterns were inspired by Ghost Downloader 3's behavior, reimplemented from scratch in DOVIRA's own code (clean-room; no Ghost code or assets used).
+
 ## [1.6.0] - Unreleased
 
 ### Added

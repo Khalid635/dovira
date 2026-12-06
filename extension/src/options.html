@@ -99,6 +99,20 @@
       Floating button and download intercept are controlled from the DOVIRA app (Settings &gt; Setup
       &amp; diagnostics).
     </p>
+    <div class="check">
+      <input id="sniffing" type="checkbox" checked />
+      <label for="sniffing" style="margin: 0">Media sniffing (list videos, streams, and images in the popup)</label>
+    </div>
+    <p class="hint">
+      Sniffing watches the media your pages load (video, audio, HLS/DASH streams, images) and lists
+      it in the popup's Resources and Images tabs, with a count on the toolbar icon. It is
+      <strong>local-only</strong>: the list stays in your browser's memory, is cleared when you
+      navigate or close the tab, and nothing leaves this machine except a download you explicitly
+      send to the DOVIRA app. Turn it off here and collection stops immediately. New permissions in
+      this version: <em>webRequest</em> (observe media responses to classify them — never blocks or
+      changes requests) and <em>tabs</em> (know which tab a resource belongs to, clear lists on
+      navigation, show the badge count).
+    </p>
     <div class="row">
       <button id="save" type="button">Save</button>
       <button id="test" type="button" class="ghost">Test connection</button>

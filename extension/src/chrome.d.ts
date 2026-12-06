@@ -41,6 +41,26 @@ declare global {
     [key: string]: unknown
   }
 
+  // v1.7: media sniffing — webRequest observation + badge + tab events.
+  interface ChromeResponseHeader {
+    name: string
+    value?: string
+  }
+
+  interface ChromeWebRequestDetails {
+    tabId: number
+    url: string
+    method: string
+    type: string
+    statusCode: number
+    responseHeaders?: ChromeResponseHeader[]
+  }
+
+  interface ChromeTabChangeInfo {
+    url?: string
+    status?: string
+  }
+
   // v1.2.0: the 1-minute ping that keeps the app's extension status live.
   interface ChromeAlarm {
     name: string
@@ -76,15 +96,33 @@ declare global {
     }
     tabs: {
       query: (query: { active: boolean; currentWindow: boolean }) => Promise<ChromeTab[]>
+      get: (tabId: number) => Promise<ChromeTab>
+      onUpdated: {
+        addListener: (cb: (tabId: number, changeInfo: ChromeTabChangeInfo, tab: ChromeTab) => void) => void
+      }
+      onRemoved: { addListener: (cb: (tabId: number) => void) => void }
     }
-    contextMenus: {
+    action: {
+      setBadgeText: (details: { tabId: number; text: string }) => Promise<void>
+      setBadgeBackgroundColor: (details: { tabId: number; color: string }) => Promise<void>
+    }
+    webRequest: {
+      onHeadersReceived: {
+        addListener: (
+          cb: (details: ChromeWebRequestDetails) => void,
+          filter: { urls: string[] },
+          extraInfoSpec: string[]
+        ) => void
+      }
+    }
+    contextMenus?: {
       removeAll: (cb?: () => void) => void
       create: (options: { id: string; title: string; contexts: string[] }) => void
       onClicked: {
         addListener: (cb: (info: ChromeContextMenuClickInfo, tab?: ChromeTab) => void) => void
       }
     }
-    downloads: {
+    downloads?: {
       onCreated: { addListener: (cb: (item: ChromeDownloadItem) => void) => void }
       cancel: (downloadId: number, cb?: () => void) => void
     }
@@ -95,6 +133,21 @@ declare global {
       local: {
         get: (keys: string | string[]) => Promise<ChromeStorageItems>
         set: (items: ChromeStorageItems) => Promise<void>
+      }
+      // v1.7: per-tab sniffed resources survive service-worker restarts
+      // (session storage is memory-only and clears with the browser).
+      session: {
+        get: (keys: string | string[]) => Promise<ChromeStorageItems>
+        set: (items: ChromeStorageItems) => Promise<void>
+        remove: (keys: string | string[]) => Promise<void>
+      }
+      onChanged: {
+        addListener: (
+          cb: (
+            changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+            areaName: string
+          ) => void
+        ) => void
       }
     }
     notifications: {

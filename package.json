@@ -1,8 +1,8 @@
 {
   "name": "dovira",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "desktopName": "dovira",
-  "description": "DOVIRA — Download Smarter. Go Further. Open-source AI download manager.",
+  "description": "DOVIRA \u2014 Download Smarter. Go Further. Open-source AI download manager.",
   "main": "./out/main/index.js",
   "author": "Khalid Bin Masud",
   "homepage": "https://electron-vite.org",

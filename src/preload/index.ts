@@ -107,6 +107,14 @@ export interface DoviraAPI {
     applyToAll: boolean
   ): Promise<{ ok: boolean; resolved: number; error?: string }>
   relinkDownload(id: string, url: string, force?: boolean): Promise<RelinkResult>
+  // v1.7: torrent file selection.
+  confirmTorrentSelection(
+    id: string,
+    selected: number[],
+    priorities: Record<string, 'normal' | 'high'>
+  ): Promise<{ ok: boolean; error?: string }>
+  cancelTorrentSelection(id: string): Promise<boolean>
+  reopenTorrentSelection(id: string): Promise<boolean>
   impersonateStatus(): Promise<ImpersonateStatus>
   // Phase 7 (v1.0): Smart features.
   smartCategorize(input: {
@@ -249,6 +257,15 @@ const api: DoviraAPI = {
     ipcRenderer.invoke('dovira:downloads:resolveNameConflict', id, choice, applyToAll),
   relinkDownload: (id: string, url: string, force?: boolean) =>
     ipcRenderer.invoke('dovira:downloads:relink', id, url, force === true),
+  confirmTorrentSelection: (
+    id: string,
+    selected: number[],
+    priorities: Record<string, 'normal' | 'high'>
+  ) => ipcRenderer.invoke('dovira:downloads:confirmTorrentSelection', id, selected, priorities),
+  cancelTorrentSelection: (id: string) =>
+    ipcRenderer.invoke('dovira:downloads:cancelTorrentSelection', id),
+  reopenTorrentSelection: (id: string) =>
+    ipcRenderer.invoke('dovira:downloads:reopenTorrentSelection', id),
   impersonateStatus: () => ipcRenderer.invoke('dovira:engines:impersonate'),
   // Phase 7 (v1.0): Smart features.
   smartCategorize: (input) => ipcRenderer.invoke('dovira:smart:categorize', input),

@@ -1,7 +1,17 @@
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { app } from 'electron'
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { basename, dirname, join } from 'node:path'
 import type { DoviraDb } from './db.ts'
@@ -47,6 +57,16 @@ import { mapEngineError } from './util/errors.ts'
 import { unwrapUrl } from './util/unwrap.ts'
 import { assessRelink, probeRelinkTarget } from './util/relink.ts'
 import {
+  fullSelection,
+  normalizeSelection,
+  parseTorrentMetadata,
+  selectedBytes,
+  shouldExpandSelection,
+  torrentSelectOptions,
+  type TorrentMetadata,
+  type TorrentSelection
+} from './util/torrent.ts'
+import {
   buildMirrorCandidates,
   isMirrorEligible,
   makeMirrorProbe,
@@ -67,13 +87,16 @@ import type {
   ProgressEvent,
   RelinkResult,
   StatusEvent,
-  ToastEvent
+  ToastEvent,
+  TorrentPriority
 } from './types.ts'
 
 interface ActiveEntry {
   gid?: string
   ytdlpJob?: YtDlpDownload
   lastPersistedAt?: number
+  /** v1.7: last getPeers poll (swarm detail cadence ~2s). */
+  lastPeerPollAt?: number
 }
 
 const MIN_FREE_BYTES = 50 * 1024 * 1024
@@ -198,7 +221,20 @@ export function validCategory(v: unknown): Category | null {
 /** v1.5: runtime engine-detail defaults for a fresh DownloadInfo row. */
 function freshEngineDetail(): Pick<
   DownloadInfo,
-  'pieceBitfield' | 'numPieces' | 'pieceLength' | 'connections' | 'seeders' | 'retryCount'
+  | 'pieceBitfield'
+  | 'numPieces'
+  | 'pieceLength'
+  | 'connections'
+  | 'seeders'
+  | 'retryCount'
+  | 'peers'
+  | 'leechers'
+  | 'uploadBytes'
+  | 'uploadSpeedBps'
+  | 'ratio'
+  | 'dhtEnabled'
+  | 'topPeerDownBps'
+  | 'topPeerUpBps'
 > {
   return {
     pieceBitfield: null,
@@ -206,8 +242,47 @@ function freshEngineDetail(): Pick<
     pieceLength: 0,
     connections: 0,
     seeders: 0,
-    retryCount: 0
+    retryCount: 0,
+    peers: 0,
+    leechers: 0,
+    uploadBytes: 0,
+    uploadSpeedBps: 0,
+    ratio: 0,
+    dhtEnabled: null,
+    topPeerDownBps: 0,
+    topPeerUpBps: 0
   }
+}
+
+/** v1.7: torrent-selection defaults for a fresh DownloadInfo row. */
+function freshTorrent(): Pick<
+  DownloadInfo,
+  | 'torrentSelectionPending'
+  | 'torrentFiles'
+  | 'torrentSelected'
+  | 'torrentPriorities'
+  | 'torrentSelectionExpanded'
+> {
+  return {
+    torrentSelectionPending: false,
+    torrentFiles: [],
+    torrentSelected: [],
+    torrentPriorities: {},
+    torrentSelectionExpanded: true
+  }
+}
+
+/** v1.7: the persisted selection shape (DB JSON column). */
+function torrentSelectionOf(d: DownloadInfo): TorrentSelection {
+  return {
+    selected: d.torrentSelected,
+    priorities: d.torrentPriorities,
+    expanded: d.torrentSelectionExpanded
+  }
+}
+
+function torrentSelectionJson(d: DownloadInfo): string {
+  return JSON.stringify(torrentSelectionOf(d))
 }
 
 /** v1.6: resilience defaults for a fresh DownloadInfo row. */
@@ -812,6 +887,178 @@ export class QueueManager extends EventEmitter {
     return this.add(pathToFileURL(path).href)
   }
 
+  /**
+   * v1.7: fetch torrent metadata, then either queue the row for the
+   * file-selection dialog or (Settings: start immediately) select
+   * every file and let the pump start it. Local .torrent files and
+   * .torrent URLs are parsed directly; magnets go through aria2's
+   * metadata-only download into a temp dir, and the saved .torrent
+   * is parsed the same way.
+   */
+  async prepareTorrent(id: string): Promise<void> {
+    const d = this.downloads.get(id)
+    if (!d || this.shutDown) return
+    d.status = 'fetching_info'
+    d.errorCode = null
+    d.errorMessage = null
+    this.db.updateDownload(id, { status: 'fetching_info', errorCode: null, errorMessage: null })
+    this.emitStatus(id)
+    let meta: TorrentMetadata
+    try {
+      meta = await this.fetchTorrentMetadata(d)
+    } catch (err) {
+      if (this.shutDown) return
+      this.fail(d, 'torrent-metadata', (err as Error).message)
+      return
+    }
+    if (this.shutDown) return
+    d.torrentFiles = meta.files
+    d.totalBytes = meta.totalBytes
+    d.title = meta.name
+    const immediate = this.settings.get().torrentStartImmediately
+    const sel = fullSelection(meta.files)
+    d.torrentSelected = sel.selected
+    d.torrentPriorities = sel.priorities
+    d.torrentSelectionExpanded = sel.expanded
+    d.torrentSelectionPending = !immediate
+    d.status = 'queued'
+    this.db.updateDownload(id, {
+      status: 'queued',
+      totalBytes: d.totalBytes,
+      title: d.title,
+      torrentSelectionPending: d.torrentSelectionPending,
+      torrentFiles: JSON.stringify(d.torrentFiles),
+      torrentSelection: torrentSelectionJson(d)
+    })
+    this.emitStatus(id)
+    if (d.torrentSelectionPending) {
+      this.emitToast({ key: 'toast.torrentSelect', params: { name: meta.name } })
+    } else {
+      void this.pump()
+    }
+  }
+
+  private async fetchTorrentMetadata(d: DownloadInfo): Promise<TorrentMetadata> {
+    if (d.url.startsWith('file:')) {
+      return parseTorrentMetadata(readFileSync(fileURLToPath(d.url)))
+    }
+    if (d.url.startsWith('magnet:')) {
+      return this.fetchMagnetMetadata(d)
+    }
+    // http(s) .torrent URL: fetch the file itself (capped — a real
+    // .torrent is kilobytes; 20 MB is generous headroom).
+    const res = await fetch(d.url, {
+      headers: { 'User-Agent': 'DOVIRA/1.7' },
+      signal: AbortSignal.timeout(30_000)
+    })
+    if (!res.ok) throw new Error(`torrent file fetch failed: HTTP ${res.status}`)
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.length === 0 || buf.length > 20 * 1024 * 1024) {
+      throw new Error('torrent file has an implausible size')
+    }
+    return parseTorrentMetadata(buf)
+  }
+
+  private async fetchMagnetMetadata(d: DownloadInfo): Promise<TorrentMetadata> {
+    const aria2 = this.aria2
+    if (!aria2) throw new Error('aria2 is not available on this platform')
+    if (!aria2.isReady()) await aria2.start()
+    const dir = join(tmpdir(), 'dovira-torrent-meta', d.id)
+    mkdirSync(dir, { recursive: true })
+    let gid: string | null = null
+    try {
+      gid = await aria2.addUri(d.url, {
+        dir,
+        'bt-metadata-only': 'true',
+        'bt-save-metadata': 'true',
+        'max-download-limit': '0'
+      })
+      const deadline = Date.now() + 120_000
+      for (;;) {
+        if (this.shutDown) throw new Error('shutting down')
+        const st = await aria2.tellStatus(gid)
+        if (st.status === 'complete') break
+        if (st.status === 'error') throw new Error(st.errorMessage ?? 'metadata download failed')
+        if (Date.now() > deadline) throw new Error('metadata download timed out')
+        await new Promise((r) => setTimeout(r, 500))
+      }
+      const saved = readdirSync(dir).find((f) => f.toLowerCase().endsWith('.torrent'))
+      if (!saved) throw new Error('aria2 did not save the torrent metadata')
+      return parseTorrentMetadata(readFileSync(join(dir, saved)))
+    } finally {
+      if (gid) {
+        try {
+          await aria2.removeDownloadResult(gid)
+        } catch {
+          // Session cleanup is best-effort.
+        }
+      }
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // Temp dir — a leftover is harmless.
+      }
+    }
+  }
+
+  /** v1.7: the selection dialog's confirm — persist and start. */
+  async confirmTorrentSelection(
+    id: string,
+    selected: number[],
+    priorities: Record<string, TorrentPriority>
+  ): Promise<{ ok: boolean; error?: string }> {
+    const d = this.downloads.get(id)
+    if (!d || !isTorrentUrl(d.url)) return { ok: false, error: 'not-found' }
+    const sel = normalizeSelection(d.torrentFiles, selected, priorities)
+    if (sel.selected.length === 0) return { ok: false, error: 'empty-selection' }
+    d.torrentSelected = sel.selected
+    d.torrentPriorities = sel.priorities
+    d.torrentSelectionExpanded = sel.expanded
+    d.torrentSelectionPending = false
+    d.totalBytes = selectedBytes(d.torrentFiles, sel.selected)
+    d.status = 'queued'
+    d.errorCode = null
+    d.errorMessage = null
+    this.db.updateDownload(id, {
+      status: 'queued',
+      totalBytes: d.totalBytes,
+      errorCode: null,
+      errorMessage: null,
+      torrentSelectionPending: false,
+      torrentSelection: torrentSelectionJson(d)
+    })
+    this.emitStatus(id)
+    void this.pump()
+    return { ok: true }
+  }
+
+  /** v1.7: the selection dialog's cancel — the row goes away. */
+  async cancelTorrentSelection(id: string): Promise<boolean> {
+    const d = this.downloads.get(id)
+    if (!d || !d.torrentSelectionPending) return false
+    return this.remove(id, false)
+  }
+
+  /** v1.7: re-open the selection dialog for a queued/paused/failed torrent. */
+  async reopenTorrentSelection(id: string): Promise<boolean> {
+    const d = this.downloads.get(id)
+    if (!d || !isTorrentUrl(d.url) || d.torrentFiles.length === 0) return false
+    if (!['queued', 'paused', 'failed'].includes(d.status)) return false
+    d.torrentSelectionPending = true
+    d.status = 'queued'
+    d.errorCode = null
+    d.errorMessage = null
+    this.db.updateDownload(id, {
+      status: 'queued',
+      errorCode: null,
+      errorMessage: null,
+      torrentSelectionPending: true
+    })
+    this.emitStatus(id)
+    return true
+  }
+
+
   async addMany(urls: string[]): Promise<{ added: number; failed: number; ids: string[] }> {
     let added = 0
     let failed = 0
@@ -962,7 +1209,31 @@ export class QueueManager extends EventEmitter {
       return { ok: false, error: 'unsupported-url' }
     }
     // Phase 4: a .torrent file URL is a torrent, not a video.
+    // v1.7: parse its metadata best-effort so the dialog can show the
+    // real name, file count, and total size before the download starts.
     if (isTorrentUrl(effective)) {
+      try {
+        const res = await fetch(effective, {
+          headers: { 'User-Agent': 'DOVIRA/1.7' },
+          signal: AbortSignal.timeout(15_000)
+        })
+        if (res.ok) {
+          const buf = new Uint8Array(await res.arrayBuffer())
+          if (buf.length > 0 && buf.length <= 20 * 1024 * 1024) {
+            const meta = parseTorrentMetadata(buf)
+            return withUw({
+              ok: true,
+              torrent: {
+                name: meta.name,
+                totalBytes: meta.totalBytes,
+                fileCount: meta.files.length
+              }
+            })
+          }
+        }
+      } catch {
+        // Fall through to the filename-only answer.
+      }
       return withUw({ ok: true, torrent: { name: filenameFromUrl(effective) } })
     }
     // Issue #1: reuse a fresh cached result for the same URL + net
@@ -1233,7 +1504,8 @@ export class QueueManager extends EventEmitter {
       conflictExistingSize: conflict?.size ?? null,
       conflictExistingAt: conflict?.at ?? null,
       conflictOwnedLive: conflict?.ownedLive ?? false,
-      ...freshEngineDetail()
+      ...freshEngineDetail(),
+      ...freshTorrent()
     }
     this.db.insertDownload({
       id: info.id,
@@ -1258,7 +1530,16 @@ export class QueueManager extends EventEmitter {
     }
     this.emitStatus(id)
     if (conflict) this.emitToast({ key: 'toast.nameConflict', params: { filename: info.filename } })
-    void this.pump()
+    // v1.7: torrents fetch metadata first — the row waits in
+    // fetching_info, then either opens the selection dialog or starts.
+    if (isTorrentUrl(url)) {
+      info.status = 'fetching_info'
+      this.db.updateDownload(id, { status: 'fetching_info' })
+      this.emitStatus(id)
+      void this.prepareTorrent(id)
+    } else {
+      void this.pump()
+    }
     return { ok: true, id }
   }
 
@@ -1420,7 +1701,8 @@ export class QueueManager extends EventEmitter {
       conflictExistingSize: conflict?.size ?? null,
       conflictExistingAt: conflict?.at ?? null,
       conflictOwnedLive: conflict?.ownedLive ?? false,
-      ...freshEngineDetail()
+      ...freshEngineDetail(),
+      ...freshTorrent()
     }
     this.db.insertDownload({
       id: info.id,
@@ -1538,7 +1820,8 @@ export class QueueManager extends EventEmitter {
       conflictExistingSize: conflict?.size ?? null,
       conflictExistingAt: conflict?.at ?? null,
       conflictOwnedLive: conflict?.ownedLive ?? false,
-      ...freshEngineDetail()
+      ...freshEngineDetail(),
+      ...freshTorrent()
     }
     this.db.insertDownload({
       id: info.id,
@@ -2042,7 +2325,8 @@ export class QueueManager extends EventEmitter {
         // Next-level: pinned rows start before every unpinned one.
         const next = [...this.downloads.values()]
           // v1.6: conflicted rows wait for the user's choice.
-          .filter((d) => d.status === 'queued' && !d.nameConflict)
+          // v1.7: torrent rows wait for the file selection.
+          .filter((d) => d.status === 'queued' && !d.nameConflict && !d.torrentSelectionPending)
           .sort(
             (a, b) =>
               Number(b.pinned) - Number(a.pinned) ||
@@ -2280,6 +2564,12 @@ export class QueueManager extends EventEmitter {
     }
     const aria2 = this.aria2
     const s = this.settings.get()
+    // v1.7: a torrent that never got its metadata (app died mid-prepare,
+    // or an old row) prepares first instead of starting blind.
+    if (isTorrentUrl(d.url) && d.torrentFiles.length === 0) {
+      await this.prepareTorrent(d.id)
+      return
+    }
     try {
       if (!aria2.isReady()) await aria2.start()
     } catch (err) {
@@ -2317,6 +2607,10 @@ export class QueueManager extends EventEmitter {
     // Phase 4: aria2 ignores `out` for torrents — the real filename
     // comes from the torrent metadata (fixed up by the poll tick).
     if (!isTorrentUrl(d.url)) opts['out'] = basename(d.savePath)
+    // v1.7: file selection + staged priorities.
+    if (isTorrentUrl(d.url) && d.torrentSelected.length > 0) {
+      Object.assign(opts, torrentSelectOptions(torrentSelectionOf(d)))
+    }
     // Phase 3: proxy applies to aria2 too (yt-dlp gets it via baseArgs).
     if (s.proxyUrl) opts['all-proxy'] = s.proxyUrl
     // Phase 5: per-link headers the browser extension sent (User-Agent /
@@ -2879,8 +3173,15 @@ export class QueueManager extends EventEmitter {
         // aria2 reports 0/0 before it has fetched headers — never let those
         // early ticks clobber the known size / done bytes (e.g. from HEAD or
         // a previous session).
-        if (total > 0) d.totalBytes = total
-        if (total > 0 || done > 0) d.doneBytes = done
+        // v1.7: a torrent with a file selection keeps its SELECTED total
+        // (aria2's totalLength is the whole torrent; its completedLength
+        // counts shared-piece bytes too, so clamp done to the selection).
+        const torrentSelectionTotal =
+          isTorrentUrl(d.url) && d.torrentFiles.length > 0 && d.totalBytes > 0
+        if (total > 0 && !torrentSelectionTotal) d.totalBytes = total
+        if (total > 0 || done > 0) {
+          d.doneBytes = torrentSelectionTotal ? Math.min(done, d.totalBytes) : done
+        }
         d.speedBps = speed
         // Phase 7: feed the adaptive sampler (aria2 speeds, 500ms ticks).
         if (speed > 0) this.adaptive.sample(speed)
@@ -2894,15 +3195,70 @@ export class QueueManager extends EventEmitter {
         d.pieceLength = Number(st.pieceLength || 0) || d.pieceLength
         d.connections = Number(st.connections || 0)
         d.seeders = Number(st.numSeeders || 0)
+        // v1.7: upload side of the swarm (ratio feeds the drawer).
+        d.uploadBytes = Number(st.uploadLength || 0)
+        d.uploadSpeedBps = Number(st.uploadSpeed || 0)
+        d.ratio = d.doneBytes > 0 ? d.uploadBytes / d.doneBytes : 0
 
         // Phase 4: torrents ignore aria2's `out` — the real file path
         // comes from the torrent metadata. Fix the row up on first sight.
+        // v1.7: the representative path is the first SELECTED file (a
+        // deselected first file never lands on disk).
         if (isTorrentUrl(d.url)) {
-          const realPath = st.files?.[0]?.path
+          if (st.files && d.torrentFiles.length > 0) {
+            d.torrentFiles = d.torrentFiles.map((f, i) => ({
+              ...f,
+              completedLength: Number(st.files?.[i]?.completedLength || f.completedLength)
+            }))
+          }
+          const repIndex =
+            d.torrentSelected.length > 0 ? Math.min(...d.torrentSelected) : 1
+          const realPath = st.files?.[repIndex - 1]?.path ?? st.files?.[0]?.path
           if (realPath && realPath !== d.savePath) {
             d.filename = basename(realPath)
             d.savePath = realPath
             this.db.updateDownload(id, { filename: d.filename, savePath: realPath })
+          }
+          // v1.7: swarm detail at ~2s cadence (getPeers is heavier
+          // than tellStatus; the drawer does not need 500ms peers).
+          if (Date.now() - (entry.lastPeerPollAt ?? 0) >= 2000) {
+            entry.lastPeerPollAt = Date.now()
+            try {
+              const peers = await aria2.getPeers(entry.gid)
+              d.peers = peers.length
+              d.seeders = peers.filter((p) => p.seeder === 'true').length
+              d.leechers = Math.max(0, d.peers - d.seeders)
+              d.topPeerDownBps = peers.reduce(
+                (a, p) => Math.max(a, Number(p.downloadSpeed || 0)),
+                0
+              )
+              d.topPeerUpBps = peers.reduce(
+                (a, p) => Math.max(a, Number(p.uploadSpeed || 0)),
+                0
+              )
+            } catch {
+              // getPeers fails for non-torrent gids mid-transition — keep last values.
+            }
+            if (d.dhtEnabled === null) {
+              try {
+                const g = await aria2.getGlobalOption()
+                d.dhtEnabled = g['enable-dht'] === 'true'
+              } catch {
+                // Unknown stays unknown; retried next peer poll.
+              }
+            }
+          }
+          // v1.7: staged priorities — widen select-file once every
+          // high-priority file is complete.
+          const sel = torrentSelectionOf(d)
+          if (shouldExpandSelection(sel, d.torrentFiles)) {
+            d.torrentSelectionExpanded = true
+            try {
+              await aria2.changeOption(entry.gid, torrentSelectOptions(torrentSelectionOf(d)))
+            } catch {
+              // Best-effort — the next start applies the widened selection.
+            }
+            this.db.updateDownload(id, { torrentSelection: torrentSelectionJson(d) })
           }
         }
 
@@ -2936,6 +3292,15 @@ export class QueueManager extends EventEmitter {
           }
           entry.gid = nextGid
           entry.lastPersistedAt = Date.now()
+          // v1.7: make sure the file selection governs the real
+          // download gid, not just the metadata gid.
+          if (d.torrentSelected.length > 0) {
+            try {
+              await aria2.changeOption(nextGid, torrentSelectOptions(torrentSelectionOf(d)))
+            } catch {
+              // The addUri options may already carry it — best-effort.
+            }
+          }
           continue
         }
         if (st.status === 'complete') {
@@ -3028,8 +3393,20 @@ export class QueueManager extends EventEmitter {
     d.etaSeconds = null
     d.connections = 0
     d.seeders = 0
+    d.peers = 0
+    d.leechers = 0
+    d.uploadSpeedBps = 0
+    d.topPeerDownBps = 0
+    d.topPeerUpBps = 0
     if (d.numPieces > 0) d.pieceBitfield = 'f'.repeat(Math.ceil(d.numPieces / 4))
     d.completedAt = Date.now()
+    // v1.7: aria2 writes shared-piece bytes into deselected files (a
+    // small file sharing a piece with a selected one lands in full).
+    // "Not selected" must mean "not on disk": remove deselected files
+    // this download created (mtime guard protects pre-existing files).
+    if (isTorrentUrl(d.url) && d.torrentFiles.length > 0) {
+      this.removeDeselectedTorrentFiles(d)
+    }
     // Phase 5: the per-link extension cookies file is no longer needed —
     // a completed download never re-runs (re-download builds fresh opts).
     this.deleteExtCookiesFile(d)
@@ -3044,6 +3421,28 @@ export class QueueManager extends EventEmitter {
     // blocks completion — a threat only warns, it never fails the file).
     void this.runPostDownloadSecurity(d)
     void this.pump()
+  }
+
+  /** v1.7: delete deselected torrent files aria2 materialized. */
+  private removeDeselectedTorrentFiles(d: DownloadInfo): void {
+    const selected = new Set(d.torrentSelected)
+    const rep =
+      d.torrentFiles.find((f) => selected.has(f.index)) ?? d.torrentFiles[0]
+    if (!rep) return
+    const saveFwd = d.savePath.replaceAll('\\', '/')
+    const suffix = `/${rep.path}`
+    const dlDir = saveFwd.endsWith(suffix) ? saveFwd.slice(0, -suffix.length) : dirname(d.savePath)
+    for (const f of d.torrentFiles) {
+      if (selected.has(f.index)) continue
+      const p = join(dlDir, ...f.path.split('/'))
+      try {
+        if (!existsSync(p)) continue
+        if (statSync(p).mtimeMs < d.createdAt - 5000) continue
+        unlinkSync(p)
+      } catch {
+        // Locked or already gone — completion still stands.
+      }
+    }
   }
 
   /**
@@ -3151,6 +3550,11 @@ export class QueueManager extends EventEmitter {
     d.etaSeconds = null
     d.connections = 0
     d.seeders = 0
+    d.peers = 0
+    d.leechers = 0
+    d.uploadSpeedBps = 0
+    d.topPeerDownBps = 0
+    d.topPeerUpBps = 0
     d.errorCode = code
     d.errorMessage = raw ? raw.slice(0, 300) : null
     this.db.updateDownload(d.id, {
@@ -3232,7 +3636,20 @@ export class QueueManager extends EventEmitter {
       numPieces: d.numPieces,
       pieceLength: d.pieceLength,
       connections: d.connections,
-      seeders: d.seeders
+      seeders: d.seeders,
+      peers: d.peers,
+      leechers: d.leechers,
+      uploadBytes: d.uploadBytes,
+      uploadSpeedBps: d.uploadSpeedBps,
+      ratio: d.ratio,
+      dhtEnabled: d.dhtEnabled,
+      topPeerDownBps: d.topPeerDownBps,
+      topPeerUpBps: d.topPeerUpBps,
+      torrentSelectionPending: d.torrentSelectionPending,
+      torrentFiles: d.torrentFiles,
+      torrentSelected: d.torrentSelected,
+      torrentPriorities: d.torrentPriorities,
+      torrentSelectionExpanded: d.torrentSelectionExpanded
     }
     this.emit('progress', payload)
   }
@@ -3250,7 +3667,12 @@ export class QueueManager extends EventEmitter {
       nameConflict: d.nameConflict,
       conflictExistingSize: d.conflictExistingSize,
       conflictExistingAt: d.conflictExistingAt,
-      conflictOwnedLive: d.conflictOwnedLive
+      conflictOwnedLive: d.conflictOwnedLive,
+      torrentSelectionPending: d.torrentSelectionPending,
+      torrentFiles: d.torrentFiles,
+      torrentSelected: d.torrentSelected,
+      torrentPriorities: d.torrentPriorities,
+      torrentSelectionExpanded: d.torrentSelectionExpanded
     }
     this.emit('status', payload)
   }

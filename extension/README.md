@@ -24,12 +24,13 @@ If the token ever leaks, press **Regenerate token** in the app and pair again �
 ## Features
 
 - **Right-click menu** — "Download with DOVIRA" on links, and "Download this page with DOVIRA" on pages/videos.
-- **Toolbar popup** — lists the current page's links (max 50) with a "Send to app" button per link, plus the app-connected status.
+- **Toolbar popup** — three tabs. **Tasks** lists the current page's links (max 50) with a "Send to app" button per link. **Resources** lists media the page actually loaded — video/audio files, HLS (.m3u8) and DASH (.mpd) streams with their segments folded in, subtitles — with checkboxes, a meta line (type · resolution when the URL carries it · size · host), and per-item or bulk Download. **Images** lists page images (sniffed + on-page, with pixel dimensions when the page reports them). The toolbar icon shows a per-tab count of detected media. Downloads go through the same pairing channel as links, with the page URL as Referer and that link's cookies.
+- **Media sniffing (v1.7)** — the background worker observes media responses (`webRequest`, non-blocking: it never blocks, delays, or changes a request) and classifies them per tab. It is **local-only**: lists live in memory + session storage, clear on navigation/tab close, and nothing leaves the machine except a download you explicitly send to DOVIRA. Turn it off in Options ("Media sniffing") and collection stops immediately, dropping what was collected. New permissions in v1.7: `webRequest` (observe responses to classify media) and `tabs` (per-tab lists, navigation clearing, badge). Honest limits: sniffing only sees responses the browser actually fetches (a stream's manifest appears once playback or preload requests it); sizes/resolutions show only when the server/URL reports them; DRM-protected streams are listed but cannot be downloaded by DOVIRA.
 - **Floating download button** — hover any `<video>` on a page (YouTube etc.) and a small "Download" button appears floating over its top-right corner, IDM-style. Click it to start the download at once — best quality up to the Settings cap, auto subtitles per Settings — with no dialog; the app window opens over the download in progress. (On YouTube the page URL is sent — yt-dlp resolves the video from it.) Tiny videos and ads are skipped. It never changes the page layout — one shared fixed-position element, nothing else — and hides 250ms after the mouse leaves so video controls stay usable. Turn it on/off in the app: **Settings → Setup & diagnostics** (on by default); a page already open needs a reload after you change it. If the extension isn't paired yet, clicking shows "Pair DOVIRA" instead — click again to open the Options page and pair.
 - **Intercept downloads (optional, OFF by default)** — in the app (**Settings → Setup & diagnostics**), turn on "Send browser downloads to DOVIRA instead". Every download the browser starts is then cancelled and sent to the app. Both switches live in the app and sync to the extension automatically — they are not set in the extension options page.
 - **Playlist links** — a playlist URL opens the app's Add dialog so entries can be picked (the floating button falls back to the dialog for playlists).
 
-The extension UI is English-only in v0.4.0 (Bangla support is a follow-up).
+The extension UI is English-only (Bangla support is a follow-up — tracked as issue #13; the app itself is fully Bangla/English).
 
 ## Install
 
@@ -71,9 +72,9 @@ extension/
   src/
     background.ts        Service worker: context menu, popup messages, intercept
     content.ts           Floating download button (video pages)
-    popup.html/.ts       Toolbar popup: page links + Send to app
-    options.html/.ts     Pairing token, port (floating button + intercept live in the app)
-    lib.ts               Shared pure helpers (cookies, URL checks)
+    popup.html/.ts       Toolbar popup: Tasks / Resources / Images tabs
+    options.html/.ts     Pairing token, port, media-sniffing toggle
+    lib.ts               Shared pure helpers (cookies, URL checks, sniffing core)
     chrome.d.ts          Minimal typed chrome.* declarations
   icons/icon.png         App logo
   dist/                  Built extension (npm run build:extension) — load this unpacked
