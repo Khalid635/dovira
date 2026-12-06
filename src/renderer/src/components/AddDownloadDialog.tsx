@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import type { LanOffer } from '../../../main/types'
 import type {
   AddOptions,
   BatchRule,
@@ -168,6 +169,32 @@ export default function AddDownloadDialog(): React.JSX.Element {
   const [embedThumbnail, setEmbedThumbnail] = useState(false)
   const [saveDir, setSaveDir] = useState('')
   const [busy, setBusy] = useState(false)
+  // v1.9: LAN hostel cache — a paired peer may already hold this file.
+  // The offer is keyed to its lookup target so a stale result never shows.
+  const [lanResult, setLanResult] = useState<{ key: string; offer: LanOffer } | null>(null)
+  const [useLan, setUseLan] = useState(true)
+  const lanKey = dialogPlainFile ? `${dialogPlainFile.filename}|${dialogUrl || url}` : ''
+  const lanOffer = lanResult && lanResult.key === lanKey ? lanResult.offer : null
+  useEffect(() => {
+    if (!dialogPlainFile || !settings?.lanSharingEnabled) return
+    let cancelled = false
+    const key = lanKey
+    void window.dovira
+      .lanLookup(dialogUrl || url)
+      .then((offer) => {
+        if (!cancelled && offer) {
+          setLanResult({ key, offer })
+          setUseLan(true)
+        }
+      })
+      .catch(() => {
+        // Lookup is advisory — the internet path always works.
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dialogPlainFile?.filename, settings?.lanSharingEnabled])
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [submitDetail, setSubmitDetail] = useState<string | null>(null)
   // Phase 4: Single | Batch mode, clip, metadata, subtitle mode, thumbnail-only.
@@ -596,7 +623,16 @@ export default function AddDownloadDialog(): React.JSX.Element {
       }
       setBusy(true)
       const res = await window.dovira.addDownload(dialogUrl || url, saveDir ? saveDir : undefined, {
-        skipDuplicateCheck: bypassDup
+        skipDuplicateCheck: bypassDup,
+        // v1.9: LAN fetch plan when the user kept the LAN chip on.
+        ...(lanOffer && useLan
+          ? {
+              lanPeerId: lanOffer.peerId,
+              lanPeerName: lanOffer.peerName,
+              lanHash: lanOffer.sha256,
+              lanSize: lanOffer.size
+            }
+          : {})
       })
       setBusy(false)
       if (res.ok) {
@@ -1072,10 +1108,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
   }
 
   // v1.8: the AI-rule bar shared by the batch draft + playlist lists.
-  const ruleBar = (
-    onApply: () => Promise<void>,
-    checking = false
-  ): React.JSX.Element | null => {
+  const ruleBar = (onApply: () => Promise<void>, checking = false): React.JSX.Element | null => {
     if (!settings?.aiRulesEnabled) return null
     return (
       <div className="mt-3" data-testid="rule-bar">
@@ -1263,8 +1296,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
                       </div>
                       {l.ruleReasons && l.ruleReasons.length > 0 && (
                         <div className="mt-0.5 text-[11px] text-[var(--warning)]">
-                          {t('dialog.ruleExcluded')}:{' '}
-                          {l.ruleReasons.map((r) => t(r)).join(' · ')}
+                          {t('dialog.ruleExcluded')}: {l.ruleReasons.map((r) => t(r)).join(' · ')}
                         </div>
                       )}
                     </div>
@@ -1775,8 +1807,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
                       </span>
                       {verdict && !verdict.match && (
                         <span className="block text-[11px] text-[var(--warning)]">
-                          {t('dialog.ruleExcluded')}:{' '}
-                          {verdict.reasons.map((r) => t(r)).join(' · ')}
+                          {t('dialog.ruleExcluded')}: {verdict.reasons.map((r) => t(r)).join(' · ')}
                         </span>
                       )}
                     </span>
@@ -1901,6 +1932,24 @@ export default function AddDownloadDialog(): React.JSX.Element {
               {dialogPlainFile.size ? formatBytes(dialogPlainFile.size) : t('dialog.unknownSize')}
               {dialogPlainFile.contentType ? `  ·  ${dialogPlainFile.contentType}` : ''}
             </div>
+            {lanOffer && (
+              <label
+                className="mt-2 flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--accent)] bg-[var(--surface-2)] p-2.5"
+                data-testid="lan-offer-chip"
+              >
+                <input
+                  type="checkbox"
+                  checked={useLan}
+                  onChange={(e) => setUseLan(e.target.checked)}
+                />
+                <span>
+                  <span className="font-medium">{t('lan.available')}</span>
+                  <span className="block text-[12px] text-[var(--muted)]">
+                    {t('lan.availableHint', { name: lanOffer.peerName })}
+                  </span>
+                </span>
+              </label>
+            )}
             <div className="flex items-center gap-2 pt-1">
               <span className="inline-flex shrink-0 items-center gap-1.5 text-[var(--muted)]">
                 <IconFolder size={14} />

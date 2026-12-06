@@ -158,6 +158,30 @@ export interface DownloadInfo {
    * the gate opens. User-paused rows never carry this flag.
    */
   budgetPaused: boolean
+  // ---------------------------------------------------------------
+  // v1.9 (LAN hostel cache): fetch this download from a paired LAN
+  // peer instead of the internet. Persisted (DB migration v10) so a
+  // paused LAN fetch resumes from the peer after a restart.
+  // ---------------------------------------------------------------
+  /** Paired peer instance id serving this download (null = internet). */
+  lanPeerId: string | null
+  /** Peer display name at offer time (card/drawer label). */
+  lanPeerName: string | null
+  /** Expected SHA-256 for a single-file LAN fetch (verified on arrival). */
+  lanHash: string | null
+  /** Per-file LAN fetch plan for torrents (path + size + expected SHA). */
+  lanFiles: LanFetchFile[]
+  /** Torrent infohash (hex) once metadata is known — the LAN index key. */
+  torrentInfoHash: string | null
+}
+
+/** v1.9: one file of a LAN fetch plan (torrent multi-file fetch). */
+export interface LanFetchFile {
+  /** Torrent-relative path (forward slashes, includes the root folder). */
+  path: string
+  size: number
+  /** Expected SHA-256 from the peer's index. */
+  sha256: string
 }
 
 /** v1.7: one file inside a torrent (aria2 1-based index). */
@@ -337,6 +361,113 @@ export interface Settings {
   webhookEnabled: boolean
   /** Webhook target URL (http/https). Empty = unset. */
   webhookUrl: string
+  // ---------------------------------------------------------------
+  // v1.9 (LAN hostel cache): share completed downloads with paired
+  // DOVIRA instances on the same LAN. Everything is OFF by default:
+  // with sharing off, DOVIRA never announces itself on the network
+  // and no LAN port is open.
+  // ---------------------------------------------------------------
+  /** Master switch for LAN sharing (discovery + server). Default OFF. */
+  lanSharingEnabled: boolean
+  /** This instance's stable random id (generated once, never a name/email). */
+  lanInstanceId: string
+  /** Name shown to LAN peers. Empty = "DOVIRA-PC-XXXX" from the id. */
+  lanDisplayName: string
+  /**
+   * Index privacy: 'hash' (default) = peers can only ask "do you
+   * have hash X?" — file names are never revealed. 'browse' =
+   * paired peers may list shared file names (explicit opt-in).
+   */
+  lanPrivacyMode: 'hash' | 'browse'
+  /** Auto-disable sharing after N minutes (0 = stay on until turned off). */
+  lanAutoOffMinutes: number
+  /** LAN server port (auto-increments on conflict). */
+  lanPort: number
+  /** Upload cap for LAN serving in KB/s. 0 = unlimited. */
+  lanSpeedCapKBps: number
+  /** Manual peers "host:port" (AP-isolation fallback when mDNS fails). */
+  lanManualPeers: string[]
+}
+
+/** v1.9: one LAN peer as the UI sees it (discovered and/or paired). */
+export interface LanPeerInfo {
+  instanceId: string
+  displayName: string
+  host: string
+  port: number
+  /** True once pairing completed (shared secret stored). */
+  paired: boolean
+  /** Seen recently (discovery/manual reachability). */
+  online: boolean
+  /** Added by hand (IP:port) rather than discovered via mDNS. */
+  manual: boolean
+  pairedAt: number | null
+  lastSeenAt: number | null
+}
+
+/** v1.9: LAN sharing state for Settings + the status strip. */
+export interface LanStatus {
+  sharing: boolean
+  /** Listening port while sharing (null = server not running). */
+  port: number | null
+  instanceId: string
+  displayName: string
+  /** Completed files currently in the shared index. */
+  sharedCount: number
+  peers: LanPeerInfo[]
+  /** Epoch ms when the auto-off timer will disable sharing (null = none). */
+  autoOffEndsAt: number | null
+  /** A pairing handshake is waiting for this user's confirm/reject. */
+  pendingPair: LanPairRequest | null
+}
+
+/** v1.9: an incoming (or outgoing) pairing handshake awaiting a decision. */
+export interface LanPairRequest {
+  instanceId: string
+  displayName: string
+  host: string
+  port: number
+  /** 6-digit code both sides must see identically. */
+  sas: string
+  /** 'incoming' = the peer asked us; 'outgoing' = we asked, confirm the code. */
+  direction: 'incoming' | 'outgoing'
+}
+
+/** v1.9: a peer has the file a new download wants (Add-dialog chip). */
+export interface LanOffer {
+  peerId: string
+  peerName: string
+  /** Expected SHA-256 the fetch will verify against. */
+  sha256: string
+  size: number
+}
+
+/** v1.9: a peer can serve (some of) a torrent's selected files. */
+export interface LanTorrentOffer {
+  peerId: string
+  peerName: string
+  /** Files the peer confirmed, keyed by torrent-relative path. */
+  files: LanFetchFile[]
+  /** True when every selected file is covered. */
+  complete: boolean
+}
+
+/** v1.9: one shared file in a peer's browse list. */
+export interface LanBrowseEntry {
+  sha256: string
+  name: string
+  size: number
+  kind: DownloadKind
+}
+
+/** v1.9: an active QR share link for one completed download. */
+export interface LanShareInfo {
+  downloadId: string
+  url: string
+  /** PNG data URL of the QR code. */
+  qrDataUrl: string
+  expiresAt: number
+  downloadCount: number
 }
 
 /** v1.8: data-budget state for the status strip + Settings meter. */
@@ -533,6 +664,12 @@ export interface StatusEvent {
   torrentSelected?: number[]
   torrentPriorities?: Record<string, TorrentPriority>
   torrentSelectionExpanded?: boolean
+  /** v1.9: LAN source state (badge + drawer label ride along). */
+  lanPeerId?: string | null
+  lanPeerName?: string | null
+  lanHash?: string | null
+  lanFiles?: LanFetchFile[]
+  torrentInfoHash?: string | null
 }
 
 /** v1.6: the user's answer to a name conflict. */

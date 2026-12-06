@@ -84,11 +84,7 @@ import {
   monthKey,
   nightWindowState
 } from './smart/dataCost.ts'
-import {
-  applyBatchRule,
-  parseBatchRule,
-  type RuleItem
-} from './smart/batchRules.ts'
+import { applyBatchRule, parseBatchRule, type RuleItem } from './smart/batchRules.ts'
 import { refineRuleWithModel } from './smart/ruleModel.ts'
 import { cleanReleaseName } from './smart/renameClean.ts'
 import { computeFrameHash } from './smart/frameHash.ts'
@@ -101,6 +97,9 @@ import {
 } from './util/githubDigest.ts'
 import { buildWebhookEvent, sendWebhook } from './webhook.ts'
 import { GEMINI_KEY_KEYS, loadSecret } from './secretStore.ts'
+import { lanFetchFile } from './lan/lanClient.ts'
+import { safeJoin } from './lan/netUtil.ts'
+import type { LanManager } from './lan/lanManager.ts'
 import type { TokenCrypto } from './tokenStore.ts'
 import type { RpcAddOptions, RpcQueuePort, RpcStatusShape } from './rpcServer.ts'
 import type {
@@ -112,6 +111,7 @@ import type {
   DownloadKind,
   FetchInfoResult,
   FileChecksumResult,
+  LanFetchFile,
   NameConflictChoice,
   PlainFileInfo,
   ProgressEvent,
@@ -129,6 +129,8 @@ interface ActiveEntry {
   lastPersistedAt?: number
   /** v1.7: last getPeers poll (swarm detail cadence ~2s). */
   lastPeerPollAt?: number
+  /** v1.9: aborts an in-flight LAN fetch (pause/cancel/remove). */
+  lanAbort?: AbortController
 }
 
 const MIN_FREE_BYTES = 50 * 1024 * 1024
@@ -343,6 +345,20 @@ function freshSignature(): Pick<
   }
 }
 
+/** v1.9: LAN-cache defaults for a fresh DownloadInfo row. */
+function freshLan(): Pick<
+  DownloadInfo,
+  'lanPeerId' | 'lanPeerName' | 'lanHash' | 'lanFiles' | 'torrentInfoHash'
+> {
+  return {
+    lanPeerId: null,
+    lanPeerName: null,
+    lanHash: null,
+    lanFiles: [],
+    torrentInfoHash: null
+  }
+}
+
 /** v1.6: resilience defaults for a fresh DownloadInfo row. */
 function freshResilience(): Pick<
   DownloadInfo,
@@ -457,6 +473,8 @@ export class QueueManager extends EventEmitter {
   private lastBudgetFlushAt = 0
   /** safeStorage adapter for the Gemini key (set by index.ts). */
   private tokenCrypto: TokenCrypto | null = null
+  /** v1.9: LAN cache manager (set by index.ts after construction). */
+  private lanManager: LanManager | null = null
   /** GitHub release digest cache: apiUrl -> assets (per app run). */
   private publisherCache = new Map<string, { name: string; digest: string | null }[]>()
 
@@ -529,6 +547,89 @@ export class QueueManager extends EventEmitter {
   /** v1.8: index.ts hands over the safeStorage adapter (Gemini key). */
   setTokenCrypto(crypto: TokenCrypto): void {
     this.tokenCrypto = crypto
+  }
+
+  /** v1.9: index.ts hands over the LAN cache manager. */
+  setLanManager(mgr: LanManager): void {
+    this.lanManager = mgr
+  }
+
+  /** v1.9: one download by id (LAN queue port). */
+  getDownload(id: string): DownloadInfo | null {
+    return this.downloads.get(id) ?? null
+  }
+
+  /** v1.9: completed downloads (the LAN index source). */
+  listCompleted(): DownloadInfo[] {
+    return [...this.downloads.values()].filter((d) => d.status === 'completed')
+  }
+
+  /**
+   * v1.9: SHA-256 of a completed download's file — computed and
+   * stored on first need (the LAN index hashes every shared file).
+   */
+  async ensureFileSha256(d: DownloadInfo): Promise<string | null> {
+    if (d.sha256) return d.sha256
+    if (!existsSync(d.savePath)) return null
+    try {
+      const sha = (await sha256File(d.savePath)).toLowerCase()
+      d.sha256 = sha
+      d.sha256CheckedAt = Date.now()
+      this.db.updateDownload(d.id, { sha256: sha, sha256CheckedAt: d.sha256CheckedAt })
+      return sha
+    } catch {
+      return null
+    }
+  }
+
+  /** v1.9: absolute path of one torrent file (traversal-safe). */
+  torrentFileAbsPath(d: DownloadInfo, torrentPath: string): string | null {
+    return safeJoin(dirname(d.savePath), torrentPath)
+  }
+
+  /**
+   * v1.9: the SHA-256 a URL's download is expected to have, when it
+   * is knowable before downloading (GitHub release digest). Feeds
+   * the LAN lookup — without a hash there is nothing privacy-safe
+   * to ask peers about.
+   */
+  async expectedHashForUrl(url: string): Promise<string | null> {
+    const ref = parseGithubReleaseUrl(url)
+    if (!ref) return null
+    const assets = await this.fetchReleaseAssets(ref)
+    if (!assets) return null
+    return publisherSha256(assets, ref.asset)
+  }
+
+  /** GitHub release assets (cached per run) — shared by verify + LAN lookup. */
+  private async fetchReleaseAssets(
+    ref: NonNullable<ReturnType<typeof parseGithubReleaseUrl>>
+  ): Promise<{ name: string; digest: string | null }[] | null> {
+    const apiUrl = releaseApiUrl(ref)
+    const cached = this.publisherCache.get(apiUrl)
+    if (cached) return cached
+    try {
+      // Unauthenticated GitHub API is 60 req/h per IP — behind CGNAT
+      // (common in BD) that budget is shared and often gone. A
+      // GITHUB_TOKEN in the environment raises it to 5000/h. The
+      // token is read per call, never stored or logged.
+      const ghToken = process.env.GITHUB_TOKEN?.trim()
+      const res = await fetch(apiUrl, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'DOVIRA',
+          'X-GitHub-Api-Version': '2022-11-28',
+          ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {})
+        },
+        signal: AbortSignal.timeout(15_000)
+      })
+      if (!res.ok) return null
+      const assets = parseReleaseAssets((await res.json()) as unknown)
+      this.publisherCache.set(apiUrl, assets)
+      return assets
+    } catch {
+      return null
+    }
   }
 
   /** v1.8: is this URL served over a local route (LAN/BDIX mirror)? */
@@ -1419,7 +1520,6 @@ export class QueueManager extends EventEmitter {
     return true
   }
 
-
   async addMany(urls: string[]): Promise<{ added: number; failed: number; ids: string[] }> {
     let added = 0
     let failed = 0
@@ -1722,6 +1822,15 @@ export class QueueManager extends EventEmitter {
       filename?: string
       /** v1.8: per-download connections (RPC split option). */
       connections?: number
+      /** v1.9: fetch from this paired LAN peer instead of the internet. */
+      lanPeerId?: string
+      lanPeerName?: string
+      /** v1.9: expected SHA-256 (LAN verify + post-download check). */
+      lanHash?: string
+      /** v1.9: expected size from the LAN offer (single-file fetch). */
+      lanSize?: number
+      /** v1.9: per-file LAN fetch plan (torrent with full LAN coverage). */
+      lanFiles?: LanFetchFile[]
     }
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
     // v1.6: unwrap wrappers/shorteners/base64 schemes first — the
@@ -1885,9 +1994,27 @@ export class QueueManager extends EventEmitter {
       conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail(),
       ...freshTorrent(),
-      ...freshSignature()
+      ...freshSignature(),
+      ...freshLan()
     }
     info.isLocal = this.computeIsLocal(info.url)
+    // v1.9: LAN fetch source (dialog chip). A LAN row is a local
+    // route by definition — the budget exemption applies.
+    if (opts?.lanHash && /^[0-9a-f]{64}$/.test(opts.lanHash)) info.lanHash = opts.lanHash
+    if (opts?.lanPeerId && info.lanHash && !isTorrentUrl(url)) {
+      info.lanPeerId = opts.lanPeerId
+      info.lanPeerName = opts.lanPeerName ?? null
+      info.isLocal = true
+      if (opts.lanSize && opts.lanSize > 0) info.totalBytes = opts.lanSize
+    }
+    // v1.9: torrent with full LAN coverage — the fetch plan rides along;
+    // startDownload runs it after metadata confirms the selection.
+    if (opts?.lanPeerId && isTorrentUrl(url) && opts.lanFiles && opts.lanFiles.length > 0) {
+      info.lanPeerId = opts.lanPeerId
+      info.lanPeerName = opts.lanPeerName ?? null
+      info.lanFiles = opts.lanFiles
+      info.isLocal = true
+    }
     this.db.insertDownload({
       id: info.id,
       url: info.url,
@@ -1903,7 +2030,12 @@ export class QueueManager extends EventEmitter {
       sortOrder: info.sortOrder,
       engine: 'aria2',
       nameConflict: info.nameConflict,
-      isLocal: info.isLocal
+      isLocal: info.isLocal,
+      lanPeerId: info.lanPeerId,
+      lanPeerName: info.lanPeerName,
+      lanHash: info.lanHash,
+      lanFiles: info.lanFiles.length > 0 ? JSON.stringify(info.lanFiles) : null,
+      torrentInfoHash: info.torrentInfoHash
     })
     this.downloads.set(id, info)
     // Next-level: mirrors ride along to startDownload (aria2.addUris).
@@ -2090,7 +2222,8 @@ export class QueueManager extends EventEmitter {
       conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail(),
       ...freshTorrent(),
-      ...freshSignature()
+      ...freshSignature(),
+      ...freshLan()
     }
     info.isLocal = this.computeIsLocal(info.url)
     this.db.insertDownload({
@@ -2212,7 +2345,8 @@ export class QueueManager extends EventEmitter {
       conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail(),
       ...freshTorrent(),
-      ...freshSignature()
+      ...freshSignature(),
+      ...freshLan()
     }
     info.isLocal = this.computeIsLocal(info.url)
     this.db.insertDownload({
@@ -2285,6 +2419,23 @@ export class QueueManager extends EventEmitter {
     }
     if (d.status !== 'downloading') return false
     const entry = this.active.get(id)
+    // v1.9: a LAN fetch pauses by aborting the transfer — the partial
+    // stays on disk and resumes from the peer (Range) on resume.
+    if (entry?.lanAbort) {
+      entry.lanAbort.abort()
+      this.active.delete(id)
+      d.status = 'paused'
+      d.speedBps = 0
+      d.etaSeconds = null
+      this.db.updateDownload(id, {
+        status: 'paused',
+        doneBytes: d.doneBytes,
+        totalBytes: d.totalBytes
+      })
+      this.emitStatus(id)
+      void this.pump()
+      return true
+    }
     if (entry?.gid) {
       const aria2 = this.aria2
       if (aria2) {
@@ -2384,6 +2535,11 @@ export class QueueManager extends EventEmitter {
     const d = this.downloads.get(id)
     if (!d) return false
     const entry = this.active.get(id)
+    // v1.9: abort an in-flight LAN fetch first (partial deleted below).
+    if (entry?.lanAbort) {
+      entry.lanAbort.abort()
+      this.active.delete(id)
+    }
     // Phase 6: a fallback row has a yt-dlp job, not a gid — kill it like
     // a yt-dlp row, or the download keeps running after cancel.
     if (d.engine === 'ytdlp' || entry?.ytdlpJob) {
@@ -2474,6 +2630,12 @@ export class QueueManager extends EventEmitter {
     const d = this.downloads.get(id)
     if (!d) return false
     const entry = this.active.get(id)
+    // v1.9: abort a LAN fetch + drop the row from the shared index.
+    if (entry?.lanAbort) {
+      entry.lanAbort.abort()
+      this.active.delete(id)
+    }
+    this.lanManager?.onDownloadRemoved(id)
     // Phase 6: see cancel() — a fallback row's yt-dlp job must be killed.
     if (d.engine === 'ytdlp' || entry?.ytdlpJob) {
       if (entry?.ytdlpJob) {
@@ -2988,6 +3150,155 @@ export class QueueManager extends EventEmitter {
     return { dir: organizeDir(baseDir, category, s.organizerFolders), category }
   }
 
+  /**
+   * v1.9: fetch a download from a paired LAN peer. Returns true when
+   * the row is settled here (completed, or paused/cancelled mid-fetch
+   * with the partial kept for LAN resume); false asks the caller to
+   * continue on the internet path (LAN fields cleared, partials
+   * removed — a prefix from the peer is never trusted blindly).
+   * Every fetched file is SHA-256-verified before completion.
+   */
+  private async runLanFetch(d: DownloadInfo): Promise<boolean> {
+    const mgr = this.lanManager
+    if (!mgr || !d.lanPeerId) return false
+    const access = mgr.peerAccess(d.lanPeerId)
+    const selfId = mgr.status().instanceId
+    if (!access || !selfId) {
+      this.clearLanPlan(d)
+      return false
+    }
+    const s = this.settings.get()
+    const capBps = s.lanSpeedCapKBps > 0 ? s.lanSpeedCapKBps * 1024 : 0
+    const abort = new AbortController()
+    this.active.set(d.id, { lanAbort: abort })
+    d.status = 'downloading'
+    d.isLocal = true
+    d.errorMessage = null
+    this.db.updateDownload(d.id, { status: 'downloading', isLocal: true })
+    this.emitStatus(d.id)
+
+    interface LanTarget {
+      sha256: string
+      size: number
+      dest: string
+    }
+    const targets: LanTarget[] = []
+    if (d.lanFiles.length > 0) {
+      for (const f of d.lanFiles) {
+        const dest = this.torrentFileAbsPath(d, f.path)
+        if (!dest) {
+          this.clearLanPlan(d)
+          this.active.delete(d.id)
+          return false
+        }
+        targets.push({ sha256: f.sha256, size: f.size, dest })
+      }
+    } else if (d.lanHash) {
+      targets.push({ sha256: d.lanHash, size: d.totalBytes, dest: d.savePath })
+    }
+    if (targets.length === 0 || targets.some((t) => t.size <= 0)) {
+      this.clearLanPlan(d)
+      this.active.delete(d.id)
+      return false
+    }
+    const total = targets.reduce((a, t) => a + t.size, 0)
+    d.totalBytes = total
+    let baseDone = 0
+    let lastPersistAt = 0
+    const onProgress = (doneBytes: number, speedBps: number): void => {
+      d.doneBytes = baseDone + doneBytes
+      d.speedBps = speedBps
+      d.etaSeconds =
+        speedBps > 0 && d.totalBytes > d.doneBytes
+          ? Math.ceil((d.totalBytes - d.doneBytes) / speedBps)
+          : null
+      this.emitProgress(d)
+      const now = Date.now()
+      if (now - lastPersistAt >= 5000) {
+        lastPersistAt = now
+        this.db.updateDownload(d.id, { doneBytes: d.doneBytes, totalBytes: d.totalBytes })
+      }
+    }
+
+    for (const t of targets) {
+      const res = await lanFetchFile(
+        access.endpoint,
+        selfId,
+        access.secret,
+        t.sha256,
+        t.size,
+        t.dest,
+        {
+          onProgress,
+          signal: abort.signal,
+          speedCapBps: capBps
+        }
+      )
+      if (this.active.get(d.id)?.lanAbort !== abort) return true // paused/cancelled/removed
+      if (!res.ok) {
+        if (res.error === 'aborted') return true
+        logMain('info', `lan fetch ${d.filename}: ${res.error} — falling back to internet`)
+        this.clearLanPlan(d)
+        this.active.delete(d.id)
+        this.emitToast({ key: 'toast.lanFallback', params: { filename: d.filename } })
+        return false
+      }
+      // SHA-256 verify — size alone never proves identity.
+      const sha = await sha256File(t.dest)
+        .then((h) => h.toLowerCase())
+        .catch(() => null)
+      if (this.active.get(d.id)?.lanAbort !== abort) return true
+      if (sha !== t.sha256) {
+        logMain('info', `lan fetch ${d.filename}: SHA mismatch — falling back to internet`)
+        this.clearLanPlan(d)
+        this.active.delete(d.id)
+        this.emitToast({ key: 'toast.lanFallback', params: { filename: d.filename } })
+        return false
+      }
+      baseDone += t.size
+      d.doneBytes = baseDone
+    }
+    this.active.delete(d.id)
+    d.sha256 = targets.length === 1 ? targets[0].sha256 : d.sha256
+    d.sha256CheckedAt = Date.now()
+    await this.complete(d.id)
+    return true
+  }
+
+  /** v1.9: drop a LAN plan + its partial files (internet fallback). */
+  private clearLanPlan(d: DownloadInfo): void {
+    const partials: string[] = []
+    if (d.lanFiles.length > 0) {
+      for (const f of d.lanFiles) {
+        const dest = this.torrentFileAbsPath(d, f.path)
+        if (dest) partials.push(dest)
+      }
+    } else if (d.lanHash) {
+      partials.push(d.savePath)
+    }
+    for (const p of partials) {
+      try {
+        if (existsSync(p)) unlinkSync(p)
+      } catch {
+        // Locked partial — aria2 overwrite guards will surface it.
+      }
+    }
+    d.lanPeerId = null
+    d.lanPeerName = null
+    d.lanHash = null
+    d.lanFiles = []
+    d.doneBytes = 0
+    d.isLocal = this.computeIsLocal(d.url)
+    this.db.updateDownload(d.id, {
+      lanPeerId: null,
+      lanPeerName: null,
+      lanHash: null,
+      lanFiles: null,
+      doneBytes: 0,
+      isLocal: d.isLocal
+    })
+  }
+
   private async startDownload(d: DownloadInfo): Promise<void> {
     if (this.shutDown) return
     if (d.engine === 'ytdlp') {
@@ -3011,6 +3322,36 @@ export class QueueManager extends EventEmitter {
     if (isTorrentUrl(d.url) && d.torrentFiles.length === 0) {
       await this.prepareTorrent(d.id)
       return
+    }
+    // v1.9: LAN hostel cache. A torrent whose selection a paired peer
+    // fully covers fetches from the peer; a row already carrying a LAN
+    // plan (Add-dialog chip) fetches from its peer. Any LAN failure
+    // falls back to the internet path below — the user never loses
+    // the download because a peer went away.
+    if (this.lanManager) {
+      if (isTorrentUrl(d.url) && d.lanFiles.length === 0 && d.torrentSelected.length > 0) {
+        try {
+          const offer = await this.lanManager.lookupTorrent(d)
+          if (offer?.complete) {
+            d.lanPeerId = offer.peerId
+            d.lanPeerName = offer.peerName
+            d.lanFiles = offer.files
+            d.isLocal = true
+            this.db.updateDownload(d.id, {
+              lanPeerId: d.lanPeerId,
+              lanPeerName: d.lanPeerName,
+              lanFiles: JSON.stringify(d.lanFiles),
+              isLocal: true
+            })
+          }
+        } catch {
+          // Lookup is advisory — BT proceeds as usual.
+        }
+      }
+      if (d.lanPeerId && (d.lanHash || d.lanFiles.length > 0)) {
+        const handled = await this.runLanFetch(d)
+        if (handled) return
+      }
     }
     try {
       if (!aria2.isReady()) await aria2.start()
@@ -3653,8 +3994,7 @@ export class QueueManager extends EventEmitter {
               completedLength: Number(st.files?.[i]?.completedLength || f.completedLength)
             }))
           }
-          const repIndex =
-            d.torrentSelected.length > 0 ? Math.min(...d.torrentSelected) : 1
+          const repIndex = d.torrentSelected.length > 0 ? Math.min(...d.torrentSelected) : 1
           const realPath = st.files?.[repIndex - 1]?.path ?? st.files?.[0]?.path
           if (realPath && realPath !== d.savePath) {
             d.filename = basename(realPath)
@@ -3674,10 +4014,7 @@ export class QueueManager extends EventEmitter {
                 (a, p) => Math.max(a, Number(p.downloadSpeed || 0)),
                 0
               )
-              d.topPeerUpBps = peers.reduce(
-                (a, p) => Math.max(a, Number(p.uploadSpeed || 0)),
-                0
-              )
+              d.topPeerUpBps = peers.reduce((a, p) => Math.max(a, Number(p.uploadSpeed || 0)), 0)
             } catch {
               // getPeers fails for non-torrent gids mid-transition — keep last values.
             }
@@ -3859,6 +4196,9 @@ export class QueueManager extends EventEmitter {
       completedAt: d.completedAt
     })
     this.emitStatus(id)
+    // v1.9: a fresh completion joins the LAN shared index (no-op
+    // while sharing is off).
+    this.lanManager?.onDownloadCompleted(d)
     // v1.8: final usage flush + gate override cleanup.
     this.flushUsage()
     this.gateOverrides.delete(id)
@@ -3929,32 +4269,9 @@ export class QueueManager extends EventEmitter {
     if (d.status !== 'completed' || !existsSync(d.savePath)) {
       return { ok: false, outcome: 'not-completed', publisherSha256: null, sha256: null }
     }
-    const apiUrl = releaseApiUrl(ref)
-    let assets = this.publisherCache.get(apiUrl)
+    const assets = await this.fetchReleaseAssets(ref)
     if (!assets) {
-      try {
-        // Unauthenticated GitHub API is 60 req/h per IP — behind
-        // CGNAT (common in BD) that budget is shared and often gone.
-        // A GITHUB_TOKEN in the environment raises it to 5000/h. The
-        // token is read per call, never stored or logged.
-        const ghToken = process.env.GITHUB_TOKEN?.trim()
-        const res = await fetch(apiUrl, {
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'User-Agent': 'DOVIRA',
-            'X-GitHub-Api-Version': '2022-11-28',
-            ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {})
-          },
-          signal: AbortSignal.timeout(15_000)
-        })
-        if (!res.ok) {
-          return { ok: false, outcome: 'fetch-failed', publisherSha256: null, sha256: null }
-        }
-        assets = parseReleaseAssets((await res.json()) as unknown)
-        this.publisherCache.set(apiUrl, assets)
-      } catch {
-        return { ok: false, outcome: 'fetch-failed', publisherSha256: null, sha256: null }
-      }
+      return { ok: false, outcome: 'fetch-failed', publisherSha256: null, sha256: null }
     }
     const digest = publisherSha256(assets, ref.asset)
     if (!digest) {
@@ -4010,7 +4327,10 @@ export class QueueManager extends EventEmitter {
     // ffmpeg when present; computeFrameHash works without it.
     let ffprobe: string | null = null
     if (ffmpeg) {
-      const sibling = join(dirname(ffmpeg), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe')
+      const sibling = join(
+        dirname(ffmpeg),
+        process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'
+      )
       if (existsSync(sibling)) ffprobe = sibling
     }
     const hash = await computeFrameHash(ffmpeg, ffprobe, d.savePath)
@@ -4310,8 +4630,7 @@ export class QueueManager extends EventEmitter {
   /** v1.7: delete deselected torrent files aria2 materialized. */
   private removeDeselectedTorrentFiles(d: DownloadInfo): void {
     const selected = new Set(d.torrentSelected)
-    const rep =
-      d.torrentFiles.find((f) => selected.has(f.index)) ?? d.torrentFiles[0]
+    const rep = d.torrentFiles.find((f) => selected.has(f.index)) ?? d.torrentFiles[0]
     if (!rep) return
     const saveFwd = d.savePath.replaceAll('\\', '/')
     const suffix = `/${rep.path}`

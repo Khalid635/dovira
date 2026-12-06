@@ -20,6 +20,7 @@ import { ClipboardWatcher } from './clipboard.ts'
 import { registerIpc } from './ipc.ts'
 import { LocalApiServer } from './localApi.ts'
 import { RpcServer } from './rpcServer.ts'
+import { LanManager } from './lan/lanManager.ts'
 import { loadOrCreateRpcToken, regenerateRpcToken } from './secretStore.ts'
 import type { TokenCrypto } from './tokenStore.ts'
 import type { RpcStatus } from './types.ts'
@@ -58,6 +59,8 @@ let clipboardWatcher: ClipboardWatcher | null = null
 let localApi: LocalApiServer | null = null
 /** v1.8: aria2-compatible JSON-RPC server (off unless enabled). */
 let rpcServer: RpcServer | null = null
+/** v1.9: LAN hostel cache manager (inert while sharing is off). */
+let lanManager: LanManager | null = null
 let rpcUserData = ''
 
 /** safeStorage adapter (DPAPI on Windows) — same shape as localApi's. */
@@ -187,6 +190,8 @@ function applyRuntimeSettings(s: Settings): void {
   if (queue) void queue.applySpeedLimits()
   // v1.8: RPC server follows its Settings toggles (start/stop/bind).
   void syncRpcServer(s)
+  // v1.9: LAN sharing follows its Settings toggles (server/discovery).
+  if (lanManager) void lanManager.sync(s)
 }
 
 function createWindow(): void {
@@ -592,6 +597,30 @@ app.whenReady().then(() => {
   queue = new QueueManager(db, settings, aria2, ytdlp)
   // v1.8: the queue reads the Gemini key through safeStorage.
   queue.setTokenCrypto(makeTokenCrypto())
+  // v1.9: LAN hostel cache — inert until Settings turns sharing on.
+  lanManager = new LanManager({
+    db,
+    settings,
+    tokenCrypto: makeTokenCrypto(),
+    queue,
+    version: app.getVersion(),
+    onStatusChanged: () => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:lan:status')
+      }
+    },
+    onPairRequest: (req) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:lan:pair-request', req)
+      }
+    },
+    toast: (t) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:toast', t)
+      }
+    }
+  })
+  queue.setLanManager(lanManager)
   rpcUserData = userData
   // Fix 2(a): resume rows left 'queued' by a previous session. The
   // constructor deliberately never pumps (tests construct a second
@@ -739,6 +768,8 @@ app.whenReady().then(() => {
     onSettingsChanged: (s) => applyRuntimeSettings(s),
     getLastEngineAutoUpdate: () => lastEngineAutoUpdate,
     getImpersonateStatus,
+    // v1.9: LAN hostel cache manager (Settings > LAN sharing).
+    lanManager,
     // v1.8: RPC status + token regeneration for Settings > Automation.
     getRpcStatus: () => rpcStatus(),
     regenerateRpcToken: () => {
@@ -833,6 +864,11 @@ app.on('before-quit', () => {
   }
   try {
     void rpcServer?.stop()
+  } catch {
+    // Never block quitting on cleanup.
+  }
+  try {
+    void lanManager?.shutdown()
   } catch {
     // Never block quitting on cleanup.
   }

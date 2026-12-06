@@ -41,6 +41,8 @@ import { emptyRule, mergeModelRule, type RuleItem } from './smart/batchRules.ts'
 import { GEMINI_KEY_KEYS, loadSecret, storeSecret } from './secretStore.ts'
 import { safeStorage } from 'electron'
 import type { TokenCrypto } from './tokenStore.ts'
+import type { LanManager } from './lan/lanManager.ts'
+import { parseHostPort } from './lan/netUtil.ts'
 
 /** safeStorage adapter for secretStore (same shape as index/localApi). */
 const secretCrypto: TokenCrypto = {
@@ -104,6 +106,8 @@ export interface IpcDeps {
   getLastEngineAutoUpdate: () => EngineAutoUpdateStatus | null
   /** v1.6: yt-dlp impersonation support + active target (Settings > Engines). */
   getImpersonateStatus: () => Promise<ImpersonateStatus>
+  /** v1.9: LAN hostel cache manager (Settings > LAN sharing). */
+  lanManager: LanManager
   /** v1.8: RPC server status (Settings > Automation). */
   getRpcStatus: () => RpcStatus
   /** v1.8: regenerate the RPC token; returns the fresh status. */
@@ -131,13 +135,41 @@ export function registerIpc(deps: IpcDeps): void {
     'dovira:downloads:add',
     async (_e, url: unknown, saveDir: unknown, opts: unknown) => {
       if (typeof url !== 'string') return { ok: false, error: 'invalid-url' }
+      const o = (opts ?? {}) as {
+        skipDuplicateCheck?: unknown
+        category?: unknown
+        lanPeerId?: unknown
+        lanPeerName?: unknown
+        lanHash?: unknown
+        lanSize?: unknown
+        lanFiles?: unknown
+      }
+      // v1.9: LAN fetch plan from the Add-dialog chip — main
+      // re-validates every field (peer id shape, hash shape, sizes).
+      const lanFiles = Array.isArray(o.lanFiles)
+        ? o.lanFiles
+            .filter(
+              (f): f is { path: string; size: number; sha256: string } =>
+                f !== null &&
+                typeof f === 'object' &&
+                typeof (f as { path?: unknown }).path === 'string' &&
+                typeof (f as { size?: unknown }).size === 'number' &&
+                (f as { size: number }).size > 0 &&
+                typeof (f as { sha256?: unknown }).sha256 === 'string' &&
+                /^[0-9a-f]{64}$/.test((f as { sha256: string }).sha256)
+            )
+            .slice(0, 512)
+        : undefined
       const res = await queue.add(url, typeof saveDir === 'string' ? saveDir : undefined, {
-        skipDuplicateCheck:
-          (opts as { skipDuplicateCheck?: unknown } | null)?.skipDuplicateCheck === true,
-        category:
-          typeof (opts as { category?: unknown } | null)?.category === 'string'
-            ? ((opts as { category?: unknown }).category as string)
-            : null
+        skipDuplicateCheck: o.skipDuplicateCheck === true,
+        category: typeof o.category === 'string' ? o.category : null,
+        lanPeerId:
+          typeof o.lanPeerId === 'string' && o.lanPeerId.length <= 64 ? o.lanPeerId : undefined,
+        lanPeerName: typeof o.lanPeerName === 'string' ? o.lanPeerName.slice(0, 80) : undefined,
+        lanHash:
+          typeof o.lanHash === 'string' && /^[0-9a-f]{64}$/.test(o.lanHash) ? o.lanHash : undefined,
+        lanSize: typeof o.lanSize === 'number' && o.lanSize > 0 ? Math.floor(o.lanSize) : undefined,
+        lanFiles: lanFiles && lanFiles.length > 0 ? lanFiles : undefined
       })
       // Dialog-first extension flow: a plain file / torrent the dialog
       // just confirmed carries per-link headers (User-Agent / Referer /
@@ -439,6 +471,54 @@ export function registerIpc(deps: IpcDeps): void {
   )
   ipcMain.handle('dovira:rpc:status', () => deps.getRpcStatus())
   ipcMain.handle('dovira:rpc:regenerate', () => deps.regenerateRpcToken())
+  // v1.9: LAN hostel cache (Settings > LAN sharing + Add-dialog chip
+  // + drawer QR share). Inputs re-validated; peer ids are instance
+  // ids (never paths), hosts must parse as host:port.
+  ipcMain.handle('dovira:lan:status', () => deps.lanManager.status())
+  ipcMain.handle('dovira:lan:pairStart', (_e, hostPort: unknown) => {
+    if (typeof hostPort !== 'string') return { ok: false, error: 'invalid' }
+    const hp = parseHostPort(hostPort.trim())
+    if (!hp) return { ok: false, error: 'invalid' }
+    return deps.lanManager.pairStart(hp.host, hp.port)
+  })
+  ipcMain.handle('dovira:lan:pairAccept', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64
+      ? deps.lanManager.pairAccept(id)
+      : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:lan:pairReject', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64 ? deps.lanManager.pairReject(id) : false
+  )
+  ipcMain.handle('dovira:lan:revoke', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64 ? deps.lanManager.revokePeer(id) : false
+  )
+  ipcMain.handle('dovira:lan:lookup', (_e, url: unknown, sha: unknown) =>
+    typeof url === 'string'
+      ? deps.lanManager.lookup(url.slice(0, 4096), typeof sha === 'string' ? sha : null)
+      : null
+  )
+  ipcMain.handle('dovira:lan:lookupTorrent', (_e, id: unknown) => {
+    if (typeof id !== 'string') return null
+    const d = queue.getDownload(id)
+    return d ? deps.lanManager.lookupTorrent(d) : null
+  })
+  ipcMain.handle('dovira:lan:browse', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64 ? deps.lanManager.browse(id) : null
+  )
+  ipcMain.handle('dovira:lan:createShare', (_e, id: unknown, minutes: unknown) =>
+    typeof id === 'string'
+      ? deps.lanManager.createShare(
+          id,
+          typeof minutes === 'number' ? Math.min(1440, Math.max(1, Math.floor(minutes))) : 60
+        )
+      : null
+  )
+  ipcMain.handle('dovira:lan:shareStatus', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.lanManager.shareStatus(id) : null
+  )
+  ipcMain.handle('dovira:lan:stopShare', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.lanManager.stopShare(id) : false
+  )
   // AI Assistant (post-v1.0, v1.1.0): one question → structured answer.
   // Main re-validates the input; the question is capped at 500 chars.
   ipcMain.handle('dovira:assistant:ask', (_e, question: unknown) =>

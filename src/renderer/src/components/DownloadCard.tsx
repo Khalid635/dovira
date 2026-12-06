@@ -256,6 +256,15 @@ export default function DownloadCard({
               {t('card.local')}
             </span>
           )}
+          {d.lanPeerId && (
+            <span
+              className="badge badge-local"
+              title={t('card.lanHint', { name: d.lanPeerName ?? '' })}
+              data-testid="card-lan-badge"
+            >
+              {t('card.lan')}
+            </span>
+          )}
           {d.publisherVerified === true && (
             <span className="badge badge-publisher" title={t('card.publisherVerifiedHint')}>
               <IconShield size={11} /> {t('card.publisherVerified')}

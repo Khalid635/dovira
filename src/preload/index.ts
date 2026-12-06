@@ -15,6 +15,13 @@ import type {
   ExtensionDownloadRequest,
   GrabberScanResult,
   ImpersonateStatus,
+  LanBrowseEntry,
+  LanFetchFile,
+  LanOffer,
+  LanPairRequest,
+  LanShareInfo,
+  LanStatus,
+  LanTorrentOffer,
   PlainFileInfo,
   PlaylistInfo,
   ProgressEvent,
@@ -37,7 +44,16 @@ export interface DoviraAPI {
   addDownload(
     url: string,
     saveDir?: string,
-    opts?: { skipDuplicateCheck?: boolean; category?: string | null }
+    opts?: {
+      skipDuplicateCheck?: boolean
+      category?: string | null
+      /** v1.9: LAN fetch plan from the Add-dialog chip. */
+      lanPeerId?: string
+      lanPeerName?: string
+      lanHash?: string
+      lanSize?: number
+      lanFiles?: LanFetchFile[]
+    }
   ): Promise<{ ok: boolean; id?: string; error?: string }>
   fetchInfo(
     url: string,
@@ -137,6 +153,20 @@ export interface DoviraAPI {
   dismissCategory(id: string): Promise<boolean>
   rpcStatus(): Promise<RpcStatus>
   regenerateRpcToken(): Promise<RpcStatus>
+  // v1.9 (LAN hostel cache).
+  lanStatus(): Promise<LanStatus>
+  lanPairStart(hostPort: string): Promise<{ ok: boolean; error?: string }>
+  lanPairAccept(id: string): Promise<{ ok: boolean; error?: string }>
+  lanPairReject(id: string): Promise<boolean>
+  lanRevoke(id: string): Promise<boolean>
+  lanLookup(url: string, sha?: string | null): Promise<LanOffer | null>
+  lanLookupTorrent(id: string): Promise<LanTorrentOffer | null>
+  lanBrowse(id: string): Promise<LanBrowseEntry[] | null>
+  lanCreateShare(id: string, minutes: number): Promise<LanShareInfo | null>
+  lanShareStatus(id: string): Promise<{ expiresAt: number; downloadCount: number } | null>
+  lanStopShare(id: string): Promise<boolean>
+  onLanStatus(cb: () => void): () => void
+  onLanPairRequest(cb: (req: LanPairRequest) => void): () => void
   // Phase 7 (v1.0): Smart features.
   smartCategorize(input: {
     filename: string
@@ -303,6 +333,20 @@ const api: DoviraAPI = {
   dismissCategory: (id: string) => ipcRenderer.invoke('dovira:downloads:dismissCategory', id),
   rpcStatus: () => ipcRenderer.invoke('dovira:rpc:status'),
   regenerateRpcToken: () => ipcRenderer.invoke('dovira:rpc:regenerate'),
+  // v1.9 (LAN hostel cache).
+  lanStatus: () => ipcRenderer.invoke('dovira:lan:status'),
+  lanPairStart: (hostPort: string) => ipcRenderer.invoke('dovira:lan:pairStart', hostPort),
+  lanPairAccept: (id: string) => ipcRenderer.invoke('dovira:lan:pairAccept', id),
+  lanPairReject: (id: string) => ipcRenderer.invoke('dovira:lan:pairReject', id),
+  lanRevoke: (id: string) => ipcRenderer.invoke('dovira:lan:revoke', id),
+  lanLookup: (url: string, sha?: string | null) =>
+    ipcRenderer.invoke('dovira:lan:lookup', url, sha ?? null),
+  lanLookupTorrent: (id: string) => ipcRenderer.invoke('dovira:lan:lookupTorrent', id),
+  lanBrowse: (id: string) => ipcRenderer.invoke('dovira:lan:browse', id),
+  lanCreateShare: (id: string, minutes: number) =>
+    ipcRenderer.invoke('dovira:lan:createShare', id, minutes),
+  lanShareStatus: (id: string) => ipcRenderer.invoke('dovira:lan:shareStatus', id),
+  lanStopShare: (id: string) => ipcRenderer.invoke('dovira:lan:stopShare', id),
   // Phase 7 (v1.0): Smart features.
   smartCategorize: (input) => ipcRenderer.invoke('dovira:smart:categorize', input),
   smartSuggestName: (input) => ipcRenderer.invoke('dovira:smart:suggestName', input),
@@ -356,6 +400,8 @@ const api: DoviraAPI = {
   onSchedulerCountdown: (cb) =>
     subscribe<SchedulerCountdown | null>('dovira:scheduler:countdown', cb),
   onClipboardLink: (cb) => subscribe<string>('dovira:clipboard:link', cb),
+  onLanStatus: (cb) => subscribe<undefined>('dovira:lan:status', cb),
+  onLanPairRequest: (cb) => subscribe<LanPairRequest>('dovira:lan:pair-request', cb),
   onProgress: (cb) => subscribe<ProgressEvent>('dovira:download:progress', cb),
   onStatus: (cb) => subscribe<StatusEvent>('dovira:download:status', cb),
   onToast: (cb) => subscribe<ToastEvent>('dovira:toast', cb)

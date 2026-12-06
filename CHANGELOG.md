@@ -2,6 +2,21 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
+## [1.9.0] - Unreleased
+
+### Added
+
+- LAN hostel cache: share completed downloads with other DOVIRA PCs on the same Wi-Fi/LAN (Settings > LAN sharing). Sharing is off by default — while off, DOVIRA announces nothing and opens no LAN port. Discovery is mDNS with a manual IP:port fallback for AP-isolated routers.
+- Two-sided pairing: both PCs show the same 6-digit code (X25519 ECDH + SAS) and both must accept before anything is shared. Paired requests are HMAC-signed; secrets are stored encrypted; revoking a peer cuts access immediately.
+- Privacy modes: hash-only (default — peers can only ask "do you have this exact file?" by hash; names stay private) or browse (opt-in — paired peers can list shared file names).
+- LAN fetch: when a paired PC already has the file a new download wants (GitHub digest, torrent infohash, or a pasted SHA), the Add dialog offers it with a chip. Transfers resume with Range requests, are SHA-256-verified, count as Local (no data cost), and fall back to the internet automatically if the peer disappears or the hash mismatches.
+- QR share links: from a completed download's drawer, create a time-limited LAN link + QR code anyone on the LAN can open in a browser. Links expire, can be stopped, and downloads through them are counted.
+- A status-bar indicator shows while LAN sharing is on, with an optional auto-off timer so it is never forgotten.
+
+### Changed
+
+- Database migration v10 adds LAN fetch fields per download, the paired-peers table, and QR share tokens (hashes only).
+
 ## [1.8.0] - Unreleased
 
 ### Added

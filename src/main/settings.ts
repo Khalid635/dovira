@@ -104,7 +104,17 @@ export const DEFAULT_SETTINGS: Settings = {
   rpcTokenEncrypted: '',
   rpcToken: '',
   webhookEnabled: false,
-  webhookUrl: ''
+  webhookUrl: '',
+  // v1.9 (LAN hostel cache): sharing OFF by default — no discovery,
+  // no open port, until the user turns it on and pairs a peer.
+  lanSharingEnabled: false,
+  lanInstanceId: '',
+  lanDisplayName: '',
+  lanPrivacyMode: 'hash',
+  lanAutoOffMinutes: 0,
+  lanPort: 17542,
+  lanSpeedCapKBps: 0,
+  lanManualPeers: []
 }
 
 const COOKIE_BROWSERS = ['none', 'chrome', 'edge', 'firefox', 'brave'] as const
@@ -267,7 +277,38 @@ function normalizeSettings(next: Settings): Settings {
   next.webhookEnabled = next.webhookEnabled === true
   if (typeof next.webhookUrl !== 'string') next.webhookUrl = ''
   else if (next.webhookUrl.length > 0 && !isValidWebhookUrl(next.webhookUrl)) next.webhookUrl = ''
+  // v1.9 (LAN hostel cache): sharing only ever turns on explicitly;
+  // the privacy mode falls back to hash-only on anything unexpected.
+  next.lanSharingEnabled = next.lanSharingEnabled === true
+  if (typeof next.lanInstanceId !== 'string') next.lanInstanceId = ''
+  else next.lanInstanceId = next.lanInstanceId.trim().slice(0, 64)
+  if (typeof next.lanDisplayName !== 'string') next.lanDisplayName = ''
+  else next.lanDisplayName = next.lanDisplayName.trim().slice(0, 40)
+  if (next.lanPrivacyMode !== 'hash' && next.lanPrivacyMode !== 'browse') {
+    next.lanPrivacyMode = 'hash'
+  }
+  next.lanAutoOffMinutes = clampInt(next.lanAutoOffMinutes, 0, 0, 10080)
+  next.lanPort = clampInt(next.lanPort, 17542, 1024, 65535)
+  next.lanSpeedCapKBps = clampInt(next.lanSpeedCapKBps, 0, 0, 1_000_000)
+  next.lanManualPeers = normalizeManualPeers(next.lanManualPeers)
   return next
+}
+
+/** Manual LAN peers — "host:port" entries, private hosts only make sense. */
+function normalizeManualPeers(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const item of v) {
+    if (typeof item !== 'string') continue
+    const m = /^([a-zA-Z0-9.-]{1,253}):(\d{1,5})$/.exec(item.trim())
+    if (!m) continue
+    const port = Number(m[2])
+    if (port < 1 || port > 65535) continue
+    const entry = `${m[1].toLowerCase()}:${port}`
+    if (!out.includes(entry)) out.push(entry)
+    if (out.length >= 20) break
+  }
+  return out
 }
 
 function clampFloat(v: unknown, fallback: number, min: number, max: number): number {

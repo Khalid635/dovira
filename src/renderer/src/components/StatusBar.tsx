@@ -8,6 +8,7 @@ export default function StatusBar(): React.JSX.Element {
   const networkClass = useStore((s) => s.networkClass)
   const appInfo = useStore((s) => s.appInfo)
   const settings = useStore((s) => s.settings)
+  const lan = useStore((s) => s.lan)
 
   const active = downloads.filter((d) => d.status === 'downloading')
   const queued = downloads.filter((d) => d.status === 'queued')
@@ -49,6 +50,21 @@ export default function StatusBar(): React.JSX.Element {
             {globalLimit > 0
               ? `${t('download.speedLimitGlobal')} · ${formatSpeed(globalLimit * 1024)}`
               : t('status.limited')}
+          </span>
+        </>
+      )}
+      {/* v1.9: LAN sharing must never be forgotten-on — a standing
+          indicator while the LAN server is listening. */}
+      {lan?.sharing && (
+        <>
+          <span className="h-3.5 w-px bg-[var(--border)]" />
+          <span
+            className="inline-flex items-center gap-1.5 tabular-nums text-[var(--accent)]"
+            data-testid="statusbar-lan"
+          >
+            {t('statusbar.lanSharing', {
+              peers: lan.peers.filter((p) => p.paired && p.online).length
+            })}
           </span>
         </>
       )}

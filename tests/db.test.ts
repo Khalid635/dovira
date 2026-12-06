@@ -53,7 +53,7 @@ describe('DoviraDb', () => {
     return id
   }
 
-  it('fresh db: migrations to v9, settings empty, subscriptions table works', () => {
+  it('fresh db: migrations to v10, settings empty, subscriptions table works', () => {
     assert.equal(db.getSetting('anything'), null)
     assert.deepEqual(db.listDownloads(), [])
     assert.deepEqual(db.listSubscriptions(), [])
@@ -62,7 +62,7 @@ describe('DoviraDb', () => {
       user_version: number
     }
     raw.close()
-    assert.equal(row.user_version, 9)
+    assert.equal(row.user_version, 10)
   })
 
   it('insert + get round-trip: defaults (engine aria2, sortOrder=createdAt, pinned false)', () => {

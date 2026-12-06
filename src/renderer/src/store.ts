@@ -4,6 +4,8 @@ import type {
   AppInfo,
   AppUpdateState,
   BudgetStatus,
+  LanPairRequest,
+  LanStatus,
   DownloadCategory,
   DownloadInfo,
   FileChecksumResult,
@@ -211,6 +213,12 @@ interface Store {
   dismissRename: (id: string) => Promise<void>
   acceptCategory: (id: string) => Promise<void>
   dismissCategory: (id: string) => Promise<void>
+  // v1.9 (LAN hostel cache): sharing status + pairing prompt.
+  lan: LanStatus | null
+  lanPairRequest: LanPairRequest | null
+  refreshLan: () => Promise<void>
+  acceptLanPair: () => Promise<void>
+  rejectLanPair: () => Promise<void>
 }
 
 // Event listeners + the 5s refresh interval are attached once per renderer
@@ -255,6 +263,8 @@ export const useStore = create<Store>()((set, get) => ({
   networkClass: null,
   schedulerCountdown: null,
   budget: null,
+  lan: null,
+  lanPairRequest: null,
 
   init: async () => {
     // Dead bridge (the preload never exposed window.dovira): no IPC call
@@ -380,13 +390,11 @@ export const useStore = create<Store>()((set, get) => ({
                 dhtEnabled: p.dhtEnabled !== undefined ? p.dhtEnabled : d.dhtEnabled,
                 topPeerDownBps: p.topPeerDownBps ?? d.topPeerDownBps,
                 topPeerUpBps: p.topPeerUpBps ?? d.topPeerUpBps,
-                torrentSelectionPending:
-                  p.torrentSelectionPending ?? d.torrentSelectionPending,
+                torrentSelectionPending: p.torrentSelectionPending ?? d.torrentSelectionPending,
                 torrentFiles: p.torrentFiles ?? d.torrentFiles,
                 torrentSelected: p.torrentSelected ?? d.torrentSelected,
                 torrentPriorities: p.torrentPriorities ?? d.torrentPriorities,
-                torrentSelectionExpanded:
-                  p.torrentSelectionExpanded ?? d.torrentSelectionExpanded
+                torrentSelectionExpanded: p.torrentSelectionExpanded ?? d.torrentSelectionExpanded
               }
             : d
         )
@@ -433,13 +441,11 @@ export const useStore = create<Store>()((set, get) => ({
                 conflictOwnedLive: ev.conflictOwnedLive ?? d.conflictOwnedLive,
                 // v1.7: selection state rides the status event so the
                 // dialog opens the moment metadata lands.
-                torrentSelectionPending:
-                  ev.torrentSelectionPending ?? d.torrentSelectionPending,
+                torrentSelectionPending: ev.torrentSelectionPending ?? d.torrentSelectionPending,
                 torrentFiles: ev.torrentFiles ?? d.torrentFiles,
                 torrentSelected: ev.torrentSelected ?? d.torrentSelected,
                 torrentPriorities: ev.torrentPriorities ?? d.torrentPriorities,
-                torrentSelectionExpanded:
-                  ev.torrentSelectionExpanded ?? d.torrentSelectionExpanded
+                torrentSelectionExpanded: ev.torrentSelectionExpanded ?? d.torrentSelectionExpanded
               }
             : d
         ),
@@ -458,6 +464,14 @@ export const useStore = create<Store>()((set, get) => ({
     })
     window.dovira.onToast((toastEv: ToastEvent) => {
       get().showToast(toastEv.key, toastEv.params)
+    })
+    // v1.9: LAN status changes + pairing prompts.
+    window.dovira.onLanStatus(() => {
+      void get().refreshLan()
+    })
+    window.dovira.onLanPairRequest((req) => {
+      set({ lanPairRequest: req })
+      void get().refreshLan()
     })
     // Phase 3: scheduler countdown modal + clipboard-link toast.
     window.dovira.onSchedulerCountdown((c) => {
@@ -490,6 +504,8 @@ export const useStore = create<Store>()((set, get) => ({
         })
       // v1.8: the budget meter rides the same 5s tick.
       void get().refreshBudget()
+      // v1.9: LAN peer online states ride it too.
+      void get().refreshLan()
     }, 5000)
   },
 
@@ -593,6 +609,29 @@ export const useStore = create<Store>()((set, get) => ({
       }))
     }
     return res
+  },
+  // v1.9 (LAN hostel cache).
+  refreshLan: async () => {
+    try {
+      const lan = await window.dovira.lanStatus()
+      set({ lan, lanPairRequest: lan.pendingPair })
+    } catch {
+      // Keep the last known LAN state.
+    }
+  },
+  acceptLanPair: async () => {
+    const req = get().lanPairRequest
+    if (!req) return
+    await window.dovira.lanPairAccept(req.instanceId)
+    set({ lanPairRequest: null })
+    await get().refreshLan()
+  },
+  rejectLanPair: async () => {
+    const req = get().lanPairRequest
+    if (!req) return
+    await window.dovira.lanPairReject(req.instanceId)
+    set({ lanPairRequest: null })
+    await get().refreshLan()
   },
   // v1.8 (Signature core).
   refreshBudget: async () => {

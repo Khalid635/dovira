@@ -17,6 +17,7 @@ import type {
   DownloadCategory,
   DownloadInfo,
   FileChecksumResult,
+  LanShareInfo,
   PublisherVerifyResult,
   RelinkResult
 } from '../../../main/types'
@@ -124,6 +125,60 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
   const [relinkBusy, setRelinkBusy] = useState(false)
   const [relinkResult, setRelinkResult] = useState<RelinkResult | null>(null)
   const [connValue, setConnValue] = useState(d.connectionsOverride)
+  // v1.9: LAN QR share (completed rows only).
+  const [lanShare, setLanShare] = useState<LanShareInfo | null>(null)
+  const [lanShareActive, setLanShareActive] = useState<{
+    expiresAt: number
+    downloadCount: number
+  } | null>(null)
+  const [lanShareBusy, setLanShareBusy] = useState(false)
+  const [lanShareCopied, setLanShareCopied] = useState(false)
+  useEffect(() => {
+    if (d.status !== 'completed') return
+    let cancelled = false
+    void window.dovira
+      .lanShareStatus(d.id)
+      .then((st) => {
+        if (!cancelled) setLanShareActive(st)
+      })
+      .catch(() => {
+        // No share — the create button still renders.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [d.id, d.status])
+  const createLanShare = (): void => {
+    setLanShareBusy(true)
+    void window.dovira
+      .lanCreateShare(d.id, 60)
+      .then((info) => {
+        setLanShare(info)
+        if (info)
+          setLanShareActive({ expiresAt: info.expiresAt, downloadCount: info.downloadCount })
+      })
+      .finally(() => setLanShareBusy(false))
+  }
+  const stopLanShare = (): void => {
+    setLanShareBusy(true)
+    void window.dovira
+      .lanStopShare(d.id)
+      .then(() => {
+        setLanShare(null)
+        setLanShareActive(null)
+      })
+      .finally(() => setLanShareBusy(false))
+  }
+  const copyLanShare = async (): Promise<void> => {
+    if (!lanShare) return
+    try {
+      await navigator.clipboard.writeText(lanShare.url)
+      setLanShareCopied(true)
+      setTimeout(() => setLanShareCopied(false), 2000)
+    } catch {
+      // Link stays selectable in the input.
+    }
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -691,6 +746,88 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
               </button>
             </div>
           </section>
+
+          {d.status === 'completed' && (
+            <section className="drawer-section" data-testid="lan-share-section">
+              <h3 className="drawer-section-title">{t('drawer.lanShare')}</h3>
+              <p className="drawer-note">{t('drawer.lanShareHint')}</p>
+              {d.lanPeerId && (
+                <p className="drawer-note mt-1">
+                  {t('drawer.lanFromPeer', { name: d.lanPeerName ?? '' })}
+                </p>
+              )}
+              {lanShare ? (
+                <div className="mt-2 flex items-start gap-3">
+                  <img
+                    src={lanShare.qrDataUrl}
+                    alt={t('drawer.lanShareQrAlt')}
+                    className="h-[120px] w-[120px] rounded-lg border border-[var(--border)] bg-white p-1"
+                    data-testid="lan-share-qr"
+                  />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <input
+                      className="input w-full font-mono text-[11px]"
+                      value={lanShare.url}
+                      readOnly
+                      aria-label={t('drawer.lanShareLink')}
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <button className="btn btn-sm" onClick={() => void copyLanShare()}>
+                        <IconCopy size={13} />
+                        {lanShareCopied ? t('settings.copied') : t('settings.copy')}
+                      </button>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        disabled={lanShareBusy}
+                        onClick={stopLanShare}
+                      >
+                        {t('drawer.lanShareStop')}
+                      </button>
+                    </div>
+                    <p className="text-[12px] text-[var(--muted)] tabular-nums">
+                      {t('drawer.lanShareExpires', {
+                        time: formatTime(lanShare.expiresAt),
+                        count: lanShare.downloadCount
+                      })}
+                    </p>
+                  </div>
+                </div>
+              ) : lanShareActive ? (
+                <div className="mt-2 space-y-2">
+                  <p className="text-[12px] text-[var(--muted)] tabular-nums">
+                    {t('drawer.lanShareExpires', {
+                      time: formatTime(lanShareActive.expiresAt),
+                      count: lanShareActive.downloadCount
+                    })}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button className="btn btn-sm" disabled={lanShareBusy} onClick={createLanShare}>
+                      {t('drawer.lanShareNewLink')}
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      disabled={lanShareBusy}
+                      onClick={stopLanShare}
+                    >
+                      {t('drawer.lanShareStop')}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  className="btn btn-primary btn-sm mt-2"
+                  data-testid="lan-share-create"
+                  disabled={lanShareBusy || !settings?.lanSharingEnabled}
+                  onClick={createLanShare}
+                >
+                  {t('drawer.lanShareCreate')}
+                </button>
+              )}
+              {!settings?.lanSharingEnabled && (
+                <p className="drawer-note mt-1">{t('drawer.lanShareNeedsSharing')}</p>
+              )}
+            </section>
+          )}
 
           {showPublisher && (
             <section className="drawer-section" data-testid="publisher-section">

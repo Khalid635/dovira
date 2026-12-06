@@ -51,6 +51,11 @@ interface DownloadRow {
   original_filename: string | null
   suggested_name: string | null
   category_suggested: string | null
+  lan_peer_id: string | null
+  lan_peer_name: string | null
+  lan_hash: string | null
+  lan_files: string | null
+  torrent_infohash: string | null
   created_at: number
   started_at: number | null
   completed_at: number | null
@@ -104,6 +109,12 @@ export interface DownloadInsert {
   torrentSelection?: string | null
   /** v1.8: local-route download (LAN/private/local-mirror host). */
   isLocal?: boolean
+  /** v1.9: LAN fetch source (paired peer + expected hashes). */
+  lanPeerId?: string | null
+  lanPeerName?: string | null
+  lanHash?: string | null
+  lanFiles?: string | null
+  torrentInfoHash?: string | null
   createdAt: number
   startedAt?: number | null
   completedAt?: number | null
@@ -152,6 +163,12 @@ export interface DownloadPatch {
   originalFilename?: string | null
   suggestedName?: string | null
   categorySuggested?: DownloadCategory | null
+  /** v1.9: LAN fetch source fields (lanFiles is a JSON string). */
+  lanPeerId?: string | null
+  lanPeerName?: string | null
+  lanHash?: string | null
+  lanFiles?: string | null
+  torrentInfoHash?: string | null
 }
 
 /**
@@ -289,6 +306,39 @@ const MIGRATIONS: { version: number; sql: string }[] = [
         local_bytes INTEGER NOT NULL DEFAULT 0
       );
     `
+  },
+  {
+    // v1.9 (LAN hostel cache): LAN fetch source per download (peer +
+    // expected hashes, so a paused LAN fetch resumes from the peer),
+    // the torrent infohash (LAN index key), paired peers (shared
+    // secret encrypted at rest), and QR share tokens (hash only).
+    version: 10,
+    sql: `
+      ALTER TABLE downloads ADD COLUMN lan_peer_id TEXT;
+      ALTER TABLE downloads ADD COLUMN lan_peer_name TEXT;
+      ALTER TABLE downloads ADD COLUMN lan_hash TEXT;
+      ALTER TABLE downloads ADD COLUMN lan_files TEXT;
+      ALTER TABLE downloads ADD COLUMN torrent_infohash TEXT;
+      CREATE TABLE IF NOT EXISTS lan_peers (
+        instance_id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        secret_encrypted TEXT NOT NULL DEFAULT '',
+        secret_plain TEXT NOT NULL DEFAULT '',
+        paired_at INTEGER NOT NULL,
+        last_seen_at INTEGER,
+        manual INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS lan_shares (
+        token_hash TEXT PRIMARY KEY,
+        download_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        download_count INTEGER NOT NULL DEFAULT 0
+      );
+    `
   }
 ]
 
@@ -362,7 +412,29 @@ function rowToInfo(row: DownloadRow): DownloadInfo {
       row.category_suggested && (CATEGORIES as readonly string[]).includes(row.category_suggested)
         ? (row.category_suggested as DownloadCategory)
         : null,
-    budgetPaused: false
+    budgetPaused: false,
+    lanPeerId: row.lan_peer_id ?? null,
+    lanPeerName: row.lan_peer_name ?? null,
+    lanHash: row.lan_hash ?? null,
+    lanFiles: parseLanFiles(row.lan_files),
+    torrentInfoHash: row.torrent_infohash ?? null
+  }
+}
+
+function parseLanFiles(json: string | null): DownloadInfo['lanFiles'] {
+  if (!json) return []
+  try {
+    const v: unknown = JSON.parse(json)
+    if (!Array.isArray(v)) return []
+    return v.filter(
+      (f): f is DownloadInfo['lanFiles'][number] =>
+        typeof f === 'object' &&
+        f !== null &&
+        typeof (f as { path?: unknown }).path === 'string' &&
+        typeof (f as { sha256?: unknown }).sha256 === 'string'
+    )
+  } catch {
+    return []
   }
 }
 
@@ -483,8 +555,9 @@ export class DoviraDb {
            site, remote_id, engine, engine_ref, format_id, format_string,
            ytdlp_state, sort_order, speed_limit_kbps, pinned, created_at, started_at, completed_at,
            category, sha256, sha256_checked_at, name_conflict, connections_override,
-           torrent_selection_pending, torrent_files, torrent_selection, is_local)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           torrent_selection_pending, torrent_files, torrent_selection, is_local,
+           lan_peer_id, lan_peer_name, lan_hash, lan_files, torrent_infohash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         d.id,
@@ -521,7 +594,12 @@ export class DoviraDb {
         d.torrentSelectionPending ? 1 : 0,
         d.torrentFiles ?? null,
         d.torrentSelection ?? null,
-        d.isLocal ? 1 : 0
+        d.isLocal ? 1 : 0,
+        d.lanPeerId ?? null,
+        d.lanPeerName ?? null,
+        d.lanHash ?? null,
+        d.lanFiles ?? null,
+        d.torrentInfoHash ?? null
       )
   }
 
@@ -564,7 +642,12 @@ export class DoviraDb {
       ['duplicateOfId', 'duplicate_of_id'],
       ['originalFilename', 'original_filename'],
       ['suggestedName', 'suggested_name'],
-      ['categorySuggested', 'category_suggested']
+      ['categorySuggested', 'category_suggested'],
+      ['lanPeerId', 'lan_peer_id'],
+      ['lanPeerName', 'lan_peer_name'],
+      ['lanHash', 'lan_hash'],
+      ['lanFiles', 'lan_files'],
+      ['torrentInfoHash', 'torrent_infohash']
     ]
     for (const [key, col] of map) {
       if (patch[key] !== undefined) {
@@ -836,7 +919,185 @@ export class DoviraDb {
       .run(key, value)
   }
 
+  // ---------------------------------------------------------------
+  // v1.9 (LAN hostel cache): paired peers + QR share tokens.
+  // Secrets are stored encrypted (safeStorage) when available; the
+  // plaintext column is the documented fallback, never both.
+  // ---------------------------------------------------------------
+
+  listLanPeers(): LanPeerRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM lan_peers ORDER BY paired_at ASC')
+      .all() as unknown as LanPeerDbRow[]
+    return rows.map(rowToLanPeer)
+  }
+
+  getLanPeer(instanceId: string): LanPeerRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM lan_peers WHERE instance_id = ?')
+      .get(instanceId) as unknown as LanPeerDbRow | undefined
+    return row ? rowToLanPeer(row) : null
+  }
+
+  upsertLanPeer(p: LanPeerRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO lan_peers
+          (instance_id, display_name, host, port, secret_encrypted, secret_plain,
+           paired_at, last_seen_at, manual)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(instance_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           host = excluded.host,
+           port = excluded.port,
+           secret_encrypted = excluded.secret_encrypted,
+           secret_plain = excluded.secret_plain,
+           last_seen_at = excluded.last_seen_at,
+           manual = excluded.manual`
+      )
+      .run(
+        p.instanceId,
+        p.displayName,
+        p.host,
+        p.port,
+        p.secretEncrypted,
+        p.secretPlain,
+        p.pairedAt,
+        p.lastSeenAt,
+        p.manual ? 1 : 0
+      )
+  }
+
+  touchLanPeer(instanceId: string, host: string, port: number, displayName: string): void {
+    this.db
+      .prepare(
+        'UPDATE lan_peers SET host = ?, port = ?, display_name = ?, last_seen_at = ? WHERE instance_id = ?'
+      )
+      .run(host, port, displayName, Date.now(), instanceId)
+  }
+
+  deleteLanPeer(instanceId: string): void {
+    this.db.prepare('DELETE FROM lan_peers WHERE instance_id = ?').run(instanceId)
+  }
+
+  insertLanShare(s: {
+    tokenHash: string
+    downloadId: string
+    expiresAt: number
+    createdAt: number
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO lan_shares (token_hash, download_id, expires_at, created_at, revoked, download_count)
+         VALUES (?, ?, ?, ?, 0, 0)`
+      )
+      .run(s.tokenHash, s.downloadId, s.expiresAt, s.createdAt)
+  }
+
+  getLanShare(tokenHash: string): LanShareRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM lan_shares WHERE token_hash = ?')
+      .get(tokenHash) as unknown as LanShareDbRow | undefined
+    return row ? rowToLanShare(row) : null
+  }
+
+  /** Active (unrevoked, unexpired) share for a download, newest first. */
+  activeLanShareFor(downloadId: string, now: number): LanShareRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM lan_shares
+         WHERE download_id = ? AND revoked = 0 AND expires_at > ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(downloadId, now) as unknown as LanShareDbRow | undefined
+    return row ? rowToLanShare(row) : null
+  }
+
+  revokeLanSharesFor(downloadId: string): void {
+    this.db.prepare('UPDATE lan_shares SET revoked = 1 WHERE download_id = ?').run(downloadId)
+  }
+
+  bumpLanShareCount(tokenHash: string): void {
+    this.db
+      .prepare('UPDATE lan_shares SET download_count = download_count + 1 WHERE token_hash = ?')
+      .run(tokenHash)
+  }
+
+  /** Drop expired/revoked share rows (housekeeping on LAN start). */
+  pruneLanShares(now: number): void {
+    this.db.prepare('DELETE FROM lan_shares WHERE revoked = 1 OR expires_at <= ?').run(now)
+  }
+
   close(): void {
     this.db.close()
+  }
+}
+
+/** v1.9: a paired LAN peer row (secret material included — main only). */
+export interface LanPeerRow {
+  instanceId: string
+  displayName: string
+  host: string
+  port: number
+  secretEncrypted: string
+  secretPlain: string
+  pairedAt: number
+  lastSeenAt: number | null
+  manual: boolean
+}
+
+interface LanPeerDbRow {
+  instance_id: string
+  display_name: string
+  host: string
+  port: number
+  secret_encrypted: string
+  secret_plain: string
+  paired_at: number
+  last_seen_at: number | null
+  manual: number
+}
+
+function rowToLanPeer(row: LanPeerDbRow): LanPeerRow {
+  return {
+    instanceId: row.instance_id,
+    displayName: row.display_name,
+    host: row.host,
+    port: row.port,
+    secretEncrypted: row.secret_encrypted,
+    secretPlain: row.secret_plain,
+    pairedAt: row.paired_at,
+    lastSeenAt: row.last_seen_at,
+    manual: row.manual === 1
+  }
+}
+
+/** v1.9: a QR share token row (only the token's SHA-256 is stored). */
+export interface LanShareRow {
+  tokenHash: string
+  downloadId: string
+  expiresAt: number
+  createdAt: number
+  revoked: boolean
+  downloadCount: number
+}
+
+interface LanShareDbRow {
+  token_hash: string
+  download_id: string
+  expires_at: number
+  created_at: number
+  revoked: number
+  download_count: number
+}
+
+function rowToLanShare(row: LanShareDbRow): LanShareRow {
+  return {
+    tokenHash: row.token_hash,
+    downloadId: row.download_id,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    revoked: row.revoked === 1,
+    downloadCount: row.download_count
   }
 }
