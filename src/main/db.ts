@@ -2,12 +2,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type {
+  DownloadCategory,
   DownloadInfo,
   DownloadKind,
   DownloadStatus,
   Subscription,
   SubscriptionVideo
 } from './types.ts'
+import { categorize, CATEGORIES } from './smart/categorize.ts'
 
 interface DownloadRow {
   id: string
@@ -33,6 +35,9 @@ interface DownloadRow {
   sort_order: number
   speed_limit_kbps: number
   pinned: number
+  category: string | null
+  sha256: string | null
+  sha256_checked_at: number | null
   created_at: number
   started_at: number | null
   completed_at: number | null
@@ -75,6 +80,8 @@ export interface DownloadInsert {
   speedLimitKBps?: number
   /** Next-level: pinned to the top of the queue. */
   pinned?: boolean
+  /** v1.5: organizer category. */
+  category?: DownloadCategory
   createdAt: number
   startedAt?: number | null
   completedAt?: number | null
@@ -100,6 +107,10 @@ export interface DownloadPatch {
   speedLimitKBps?: number
   /** Next-level: pinned to the top of the queue. */
   pinned?: boolean
+  /** v1.5: organizer category + SHA-256 verification result. */
+  category?: DownloadCategory
+  sha256?: string | null
+  sha256CheckedAt?: number | null
 }
 
 /**
@@ -184,6 +195,16 @@ const MIGRATIONS: { version: number; sql: string }[] = [
         pending TEXT NOT NULL DEFAULT '[]'
       );
     `
+  },
+  {
+    // v1.5: organizer category (NULL = derive from filename/kind on read,
+    // so pre-v1.5 rows categorize themselves) + SHA-256 verification.
+    version: 6,
+    sql: `
+      ALTER TABLE downloads ADD COLUMN category TEXT;
+      ALTER TABLE downloads ADD COLUMN sha256 TEXT;
+      ALTER TABLE downloads ADD COLUMN sha256_checked_at INTEGER;
+    `
   }
 ]
 
@@ -214,7 +235,19 @@ function rowToInfo(row: DownloadRow): DownloadInfo {
     ytdlpState: row.ytdlp_state,
     sortOrder: row.sort_order ?? row.created_at,
     speedLimitKBps: row.speed_limit_kbps ?? 0,
-    pinned: row.pinned === 1
+    pinned: row.pinned === 1,
+    category:
+      row.category && (CATEGORIES as readonly string[]).includes(row.category)
+        ? (row.category as DownloadCategory)
+        : categorize({ filename: row.filename, kind: (row.kind as DownloadKind) || 'file' }),
+    sha256: row.sha256 ?? null,
+    sha256CheckedAt: row.sha256_checked_at ?? null,
+    pieceBitfield: null,
+    numPieces: 0,
+    pieceLength: 0,
+    connections: 0,
+    seeders: 0,
+    retryCount: 0
   }
 }
 
@@ -287,8 +320,9 @@ export class DoviraDb {
           (id, url, title, filename, save_path, kind, format_label, status,
            total_bytes, done_bytes, error_code, error_message, thumbnail_url,
            site, remote_id, engine, engine_ref, format_id, format_string,
-           ytdlp_state, sort_order, speed_limit_kbps, pinned, created_at, started_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           ytdlp_state, sort_order, speed_limit_kbps, pinned, created_at, started_at, completed_at,
+           category, sha256, sha256_checked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         d.id,
@@ -316,7 +350,10 @@ export class DoviraDb {
         d.pinned ? 1 : 0,
         d.createdAt,
         d.startedAt ?? null,
-        d.completedAt ?? null
+        d.completedAt ?? null,
+        d.category ?? null,
+        null,
+        null
       )
   }
 
@@ -341,7 +378,10 @@ export class DoviraDb {
       ['ytdlpState', 'ytdlp_state'],
       ['sortOrder', 'sort_order'],
       ['speedLimitKBps', 'speed_limit_kbps'],
-      ['pinned', 'pinned']
+      ['pinned', 'pinned'],
+      ['category', 'category'],
+      ['sha256', 'sha256'],
+      ['sha256CheckedAt', 'sha256_checked_at']
     ]
     for (const [key, col] of map) {
       if (patch[key] !== undefined) {

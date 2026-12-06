@@ -2,6 +2,19 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
+## [1.5.0] - Unreleased
+
+### Added
+
+- Look upgrade (v1.5): the download list is rebuilt around compact task rows with a chunk-map progress line drawn from aria2's real piece bitfield (paused turns solid amber; the percentage and speed sparkline stay - they are DOVIRA's edge). One unified toolbar (All / Downloading / Completed, Start all / Pause all, sort, category, live total speed) replaces the old button row and stat cards, which became a single status strip.
+- Multi-select with a batch command bar: tick rows (shift-click for ranges, Ctrl+A for all visible) and pause, resume, retry, remove, delete files, or move them to a category - optionally moving the files on disk too.
+- Task detail drawer: piece map, connections, torrent seeders, retry count, file info with copy buttons, per-download speed limit, category move, and SHA-256 verification (paste an expected hash to compare; the verified badge stays on the row).
+- Categories everywhere: every download carries a persisted category (Video / Music / Documents / Archives / Programs / Images / Others), filterable from the sidebar and toolbar; batch adds now show per-item draft cards where each line's category and folder can be reviewed before anything starts.
+- Theme unification: brand green is the default accent in both dark and light themes (dark was blue before), with an accent picker in Settings (green / blue / violet / orange / pink / system). Settings itself is now grouped - the left nav switches groups instead of scrolling one long page.
+- Drop overlay: drag a link or a .torrent file onto the window to add it. The list is virtualized, so hundreds of downloads scroll smoothly. Empty states now explain themselves per filter instead of showing a blank list.
+
+The compact-row direction was inspired by Ghost Downloader 3's UI patterns, reimplemented from scratch in DOVIRA's own code (clean-room; no Ghost code or assets used).
+
 ## [1.4.3] - 2026-11-25
 
 ### Added

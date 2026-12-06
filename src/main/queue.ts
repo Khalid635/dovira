@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { app } from 'electron'
-import { existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs'
-import { basename, dirname } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { basename, dirname, join } from 'node:path'
 import type { DoviraDb } from './db.ts'
 import type { SettingsManager } from './settings.ts'
 import type { Aria2Manager } from './engines/aria2.ts'
@@ -16,7 +17,8 @@ import {
   type YtDlpDownload,
   type YtDlpDownloadOpts
 } from './engines/ytdlp.ts'
-import { categorize, organizeDir, type Category } from './smart/categorize.ts'
+import { categorize, organizeDir, CATEGORIES, type Category } from './smart/categorize.ts'
+import { sha256File } from './checksum.ts'
 import { suggestName } from './smart/naming.ts'
 import { AdaptiveNet } from './smart/adaptive.ts'
 import { cookiesFileHash, FetchInfoCache } from './util/fetchInfoCache.ts'
@@ -45,9 +47,11 @@ import { diskFreeBytes } from './util/paths.ts'
 import { logMain } from './logger.ts'
 import type {
   AddOptions,
+  DownloadCategory,
   DownloadInfo,
   DownloadKind,
   FetchInfoResult,
+  FileChecksumResult,
   PlainFileInfo,
   ProgressEvent,
   StatusEvent,
@@ -170,6 +174,28 @@ export function kindFromCategory(filename: string): DownloadKind {
   if (category === 'Video') return 'video'
   if (category === 'Music') return 'audio'
   return 'file'
+}
+
+/** v1.5: a category string from the renderer, validated against the known set. */
+export function validCategory(v: unknown): Category | null {
+  return typeof v === 'string' && (CATEGORIES as readonly string[]).includes(v)
+    ? (v as Category)
+    : null
+}
+
+/** v1.5: runtime engine-detail defaults for a fresh DownloadInfo row. */
+function freshEngineDetail(): Pick<
+  DownloadInfo,
+  'pieceBitfield' | 'numPieces' | 'pieceLength' | 'connections' | 'seeders' | 'retryCount'
+> {
+  return {
+    pieceBitfield: null,
+    numPieces: 0,
+    pieceLength: 0,
+    connections: 0,
+    seeders: 0,
+    retryCount: 0
+  }
 }
 
 interface YtDlpState {
@@ -375,6 +401,156 @@ export class QueueManager extends EventEmitter {
    * many were queued (a duplicate URL counts as added via its existing
    * row) and how many failed.
    */
+  /**
+   * v1.5: SHA-256 verification of a completed file (user-triggered from the
+   * card/drawer). Persists the hash so the badge survives restarts; when the
+   * user pastes an expected hash, reports whether it matches.
+   */
+  async verifyChecksum(id: string, expected?: string | null): Promise<FileChecksumResult> {
+    const checkedAt = Date.now()
+    const exp =
+      typeof expected === 'string' && /^[0-9a-fA-F]{64}$/.test(expected.trim())
+        ? expected.trim().toLowerCase()
+        : null
+    const d = this.downloads.get(id)
+    if (!d)
+      return {
+        ok: false,
+        sha256: null,
+        expected: exp,
+        matches: null,
+        checkedAt,
+        error: 'not-found'
+      }
+    if (d.status !== 'completed') {
+      return {
+        ok: false,
+        sha256: null,
+        expected: exp,
+        matches: null,
+        checkedAt,
+        error: 'not-completed'
+      }
+    }
+    if (!existsSync(d.savePath)) {
+      return {
+        ok: false,
+        sha256: null,
+        expected: exp,
+        matches: null,
+        checkedAt,
+        error: 'file-missing'
+      }
+    }
+    try {
+      const sha = (await sha256File(d.savePath)).toLowerCase()
+      d.sha256 = sha
+      d.sha256CheckedAt = checkedAt
+      this.db.updateDownload(id, { sha256: sha, sha256CheckedAt: checkedAt })
+      return { ok: true, sha256: sha, expected: exp, matches: exp ? sha === exp : null, checkedAt }
+    } catch {
+      return {
+        ok: false,
+        sha256: null,
+        expected: exp,
+        matches: null,
+        checkedAt,
+        error: 'read-failed'
+      }
+    }
+  }
+
+  /**
+   * v1.5: batch move-to-category. Always updates the persisted category;
+   * with moveFile, completed/paused/queued rows also move their file (and
+   * partials + aria2 control file) into the category folder. Active
+   * downloads only change category - their file is never yanked mid-write.
+   */
+  async moveToCategory(
+    ids: string[],
+    category: string,
+    moveFile: boolean
+  ): Promise<{ updated: number; fileMoved: number; failed: number }> {
+    const cat = validCategory(category)
+    if (!cat) return { updated: 0, fileMoved: 0, failed: ids.length }
+    const s = this.settings.get()
+    const targetDir = organizeDir(s.downloadDir, cat, s.organizerFolders)
+    let updated = 0
+    let fileMoved = 0
+    let failed = 0
+    for (const id of [...new Set(ids)]) {
+      const d = this.downloads.get(id)
+      if (!d) {
+        failed++
+        continue
+      }
+      let pathChanged = false
+      let moved = false
+      if (moveFile && d.status !== 'downloading' && d.status !== 'processing') {
+        try {
+          const res = this.moveDownloadFiles(d, targetDir)
+          pathChanged = res !== 'same'
+          moved = res === 'moved'
+        } catch {
+          failed++
+          continue
+        }
+      }
+      d.category = cat as DownloadCategory
+      this.db.updateDownload(id, {
+        category: d.category,
+        ...(pathChanged ? { savePath: d.savePath, filename: d.filename } : {})
+      })
+      updated++
+      if (moved) fileMoved++
+      this.emitStatus(id)
+    }
+    return { updated, fileMoved, failed }
+  }
+
+  /** Move a row's file + partials into targetDir. Returns what happened. */
+  private moveDownloadFiles(d: DownloadInfo, targetDir: string): 'moved' | 'repathed' | 'same' {
+    if (sameDir(dirname(d.savePath), targetDir)) return 'same'
+    mkdirSync(targetDir, { recursive: true })
+    const target = this.resolveUniqueSavePath(targetDir, d.filename)
+    const targetBase = basename(target)
+    const oldBase = basename(d.savePath)
+    const oldStem = oldBase.replace(/\.[^.]*$/, '')
+    const newStem = targetBase.replace(/\.[^.]*$/, '')
+    const sources = [d.savePath, `${d.savePath}.aria2`, ...ytdlpPartFiles(d.savePath)].filter(
+      (p, i, a) => a.indexOf(p) === i && existsSync(p)
+    )
+    const pairs: [string, string][] = []
+    try {
+      for (const src of sources) {
+        const dest =
+          src === d.savePath ? target : join(targetDir, basename(src).replace(oldStem, newStem))
+        renameSync(src, dest)
+        pairs.push([src, dest])
+      }
+    } catch (err) {
+      for (const [src, dest] of pairs.reverse()) {
+        try {
+          renameSync(dest, src)
+        } catch {
+          // Best-effort rollback; the row keeps its old path either way.
+        }
+      }
+      throw err
+    }
+    d.savePath = target
+    d.filename = targetBase
+    return sources.length > 0 ? 'moved' : 'repathed'
+  }
+
+  /** v1.5: a .torrent file dropped on the window (or picked in the dialog). */
+  async addTorrentFile(path: string): Promise<{ ok: boolean; id?: string; error?: string }> {
+    if (!path.toLowerCase().endsWith('.torrent') || !existsSync(path)) {
+      return { ok: false, error: 'invalid-url' }
+    }
+    return this.add(pathToFileURL(path).href)
+  }
+
   async addMany(urls: string[]): Promise<{ added: number; failed: number; ids: string[] }> {
     let added = 0
     let failed = 0
@@ -392,6 +568,7 @@ export class QueueManager extends EventEmitter {
   }
 
   list(): DownloadInfo[] {
+    for (const d of this.downloads.values()) d.retryCount = this.retryCount.get(d.id) ?? 0
     return [...this.downloads.values()].sort((a, b) => b.createdAt - a.createdAt)
   }
 
@@ -545,7 +722,7 @@ export class QueueManager extends EventEmitter {
   async add(
     url: string,
     saveDir?: string,
-    opts?: { skipDuplicateCheck?: boolean; mirrors?: string[] }
+    opts?: { skipDuplicateCheck?: boolean; mirrors?: string[]; category?: string | null }
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
     let parsed: URL
     try {
@@ -554,10 +731,14 @@ export class QueueManager extends EventEmitter {
       return { ok: false, error: 'invalid-url' }
     }
     // Phase 4: magnet: links are accepted (routed to aria2 as torrents).
+    // v1.5: a dropped local .torrent file arrives as a file: URL.
+    const isLocalTorrent =
+      parsed.protocol === 'file:' && parsed.pathname.toLowerCase().endsWith('.torrent')
     if (
       parsed.protocol !== 'http:' &&
       parsed.protocol !== 'https:' &&
-      parsed.protocol !== 'magnet:'
+      parsed.protocol !== 'magnet:' &&
+      !isLocalTorrent
     ) {
       return { ok: false, error: 'unsupported-url' }
     }
@@ -578,9 +759,13 @@ export class QueueManager extends EventEmitter {
     // Phase 4: no HEAD fetch for magnets (HEAD on a magnet is meaningless);
     // the name comes from the magnet's dn= param instead.
     const isMagnet = parsed.protocol === 'magnet:'
-    let filename = isMagnet ? magnetName(url.trim()) : filenameFromUrl(url)
+    let filename = isMagnet
+      ? magnetName(url.trim())
+      : isLocalTorrent
+        ? basename(fileURLToPath(parsed))
+        : filenameFromUrl(url)
     let totalBytes = 0
-    if (!isMagnet) {
+    if (!isMagnet && !isLocalTorrent) {
       try {
         const head = await fetch(url, {
           method: 'HEAD',
@@ -613,14 +798,23 @@ export class QueueManager extends EventEmitter {
         template: s.nameTemplate
       })
     }
-    if (s.smartOrganizer && !saveDir) {
-      dir = await this.organizeSaveDir(dir, filename, {
+    // v1.5: an explicit category (batch draft card) wins and routes the
+    // folder; otherwise the organizer rules decide (and report back).
+    let category: Category =
+      validCategory(opts?.category) ??
+      categorize({ filename, kind: 'file', site: parsed.hostname, overrides: s.organizerOverrides })
+    if (validCategory(opts?.category)) {
+      dir = organizeDir(s.downloadDir, category, s.organizerFolders)
+    } else if (s.smartOrganizer && !saveDir) {
+      const organized = await this.organizeSaveDir(dir, filename, {
         kind: 'file',
         site: parsed.hostname,
         duration: null,
         ytCategory: null,
         title: null
       })
+      dir = organized.dir
+      category = organized.category
     }
     // Issue #2: the duplicate panel's Re-download / Keep both pass
     // skipDuplicateCheck through (videos already had it via addWithOptions).
@@ -670,7 +864,11 @@ export class QueueManager extends EventEmitter {
       ytdlpState: null,
       sortOrder: now,
       speedLimitKBps: 0,
-      pinned: false
+      pinned: false,
+      category: category as DownloadCategory,
+      sha256: null,
+      sha256CheckedAt: null,
+      ...freshEngineDetail()
     }
     this.db.insertDownload({
       id: info.id,
@@ -681,6 +879,7 @@ export class QueueManager extends EventEmitter {
       status: 'queued',
       totalBytes,
       doneBytes: 0,
+      category: info.category,
       site: info.site,
       createdAt: info.createdAt,
       sortOrder: info.sortOrder,
@@ -745,14 +944,26 @@ export class QueueManager extends EventEmitter {
     // Phase 7: organizer — only when the path is still the bare download
     // dir (the dialog already organized its own path; a folder the user
     // picked by hand is respected).
-    if (s.smartOrganizer && sameDir(dir, s.downloadDir)) {
-      dir = await this.organizeSaveDir(dir, filename, {
+    let category: Category =
+      validCategory(opts.category) ??
+      categorize({
+        filename,
+        kind: opts.kind,
+        site: parsed.hostname,
+        overrides: s.organizerOverrides
+      })
+    if (validCategory(opts.category)) {
+      dir = organizeDir(s.downloadDir, category, s.organizerFolders)
+    } else if (s.smartOrganizer && sameDir(dir, s.downloadDir)) {
+      const organized = await this.organizeSaveDir(dir, filename, {
         kind: opts.kind,
         site: parsed.hostname,
         duration: null,
         ytCategory: null,
         title: opts.title ?? null
       })
+      dir = organized.dir
+      category = organized.category
     }
     // Phase 7: duplicate safety net (the dialog pre-checks; this catches
     // races and extension adds). Re-download / Keep both pass
@@ -828,7 +1039,11 @@ export class QueueManager extends EventEmitter {
       ytdlpState: JSON.stringify(state),
       sortOrder: now,
       speedLimitKBps: 0,
-      pinned: false
+      pinned: false,
+      category: category as DownloadCategory,
+      sha256: null,
+      sha256CheckedAt: null,
+      ...freshEngineDetail()
     }
     this.db.insertDownload({
       id: info.id,
@@ -838,6 +1053,7 @@ export class QueueManager extends EventEmitter {
       savePath: info.savePath,
       kind: info.kind,
       formatLabel: info.formatLabel,
+      category: info.category,
       status: 'queued',
       totalBytes: 0,
       doneBytes: 0,
@@ -931,7 +1147,11 @@ export class QueueManager extends EventEmitter {
       ytdlpState: JSON.stringify(state),
       sortOrder: now,
       speedLimitKBps: 0,
-      pinned: false
+      pinned: false,
+      category: 'Images' as DownloadCategory,
+      sha256: null,
+      sha256CheckedAt: null,
+      ...freshEngineDetail()
     }
     this.db.insertDownload({
       id: info.id,
@@ -941,6 +1161,7 @@ export class QueueManager extends EventEmitter {
       savePath: info.savePath,
       kind: info.kind,
       formatLabel: info.formatLabel,
+      category: info.category,
       status: 'queued',
       totalBytes: 0,
       doneBytes: 0,
@@ -1622,7 +1843,7 @@ export class QueueManager extends EventEmitter {
       ytCategory?: string | null
       title?: string | null
     }
-  ): Promise<string> {
+  ): Promise<{ dir: string; category: Category }> {
     const s = this.settings.get()
     let category = categorize({ filename, ...input, overrides: s.organizerOverrides })
     if (category === 'Others' && s.localModelEnabled) {
@@ -1637,7 +1858,7 @@ export class QueueManager extends EventEmitter {
       )
       if (modelCat) category = modelCat
     }
-    return organizeDir(baseDir, category, s.organizerFolders)
+    return { dir: organizeDir(baseDir, category, s.organizerFolders), category }
   }
 
   private async startDownload(d: DownloadInfo): Promise<void> {
@@ -1704,7 +1925,9 @@ export class QueueManager extends EventEmitter {
       const gid =
         mirrors && mirrors.length > 0
           ? await aria2.addUris(d.url, mirrors, opts)
-          : await aria2.addUri(d.url, opts)
+          : d.url.startsWith('file:')
+            ? await aria2.addTorrent(readFileSync(fileURLToPath(d.url)).toString('base64'), opts)
+            : await aria2.addUri(d.url, opts)
       // Phase 7: addUri does NOT apply the global option — aria2 keeps
       // whatever max-overall-download-limit it already had (e.g. 200 KB/s
       // from an earlier limit). Sync it explicitly, so a limit that was
@@ -2224,6 +2447,12 @@ export class QueueManager extends EventEmitter {
           speed > 0 && d.totalBytes > d.doneBytes
             ? Math.round((d.totalBytes - d.doneBytes) / speed)
             : null
+        // v1.5: aria2 piece map + engine detail for the chunk-map line/drawer.
+        if (typeof st.bitfield === 'string') d.pieceBitfield = st.bitfield
+        d.numPieces = Number(st.numPieces || 0) || d.numPieces
+        d.pieceLength = Number(st.pieceLength || 0) || d.pieceLength
+        d.connections = Number(st.connections || 0)
+        d.seeders = Number(st.numSeeders || 0)
 
         // Phase 4: torrents ignore aria2's `out` — the real file path
         // comes from the torrent metadata. Fix the row up on first sight.
@@ -2352,6 +2581,9 @@ export class QueueManager extends EventEmitter {
     }
     d.speedBps = 0
     d.etaSeconds = null
+    d.connections = 0
+    d.seeders = 0
+    if (d.numPieces > 0) d.pieceBitfield = 'f'.repeat(Math.ceil(d.numPieces / 4))
     d.completedAt = Date.now()
     // Phase 5: the per-link extension cookies file is no longer needed —
     // a completed download never re-runs (re-download builds fresh opts).
@@ -2413,6 +2645,7 @@ export class QueueManager extends EventEmitter {
     const maxRetry = this.settings.get().autoRetry
     if (retries < maxRetry) {
       this.retryCount.set(id, retries + 1)
+      d.retryCount = retries + 1
       d.status = 'queued'
       d.speedBps = 0
       d.etaSeconds = null
@@ -2435,6 +2668,8 @@ export class QueueManager extends EventEmitter {
     d.status = 'failed'
     d.speedBps = 0
     d.etaSeconds = null
+    d.connections = 0
+    d.seeders = 0
     d.errorCode = code
     d.errorMessage = raw ? raw.slice(0, 300) : null
     this.db.updateDownload(d.id, {
@@ -2511,7 +2746,12 @@ export class QueueManager extends EventEmitter {
       speedBps: d.speedBps,
       etaSeconds: d.etaSeconds,
       status: d.status,
-      networkClass: this.adaptive.classify()
+      networkClass: this.adaptive.classify(),
+      pieceBitfield: d.pieceBitfield,
+      numPieces: d.numPieces,
+      pieceLength: d.pieceLength,
+      connections: d.connections,
+      seeders: d.seeders
     }
     this.emit('progress', payload)
   }

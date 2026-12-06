@@ -101,7 +101,7 @@ test('small plain-file download completes and shows in Home and History', async 
   await expect(progress.getByRole('button', { name: 'Close', exact: true })).toBeVisible()
   await progress.getByRole('button', { name: 'Close', exact: true }).click()
 
-  const card = app.mainPage.locator('.dl-grid', { hasText: 'small.zip' })
+  const card = app.mainPage.locator('[data-testid="download-card"]', { hasText: 'small.zip' })
   await expect(card.getByText('Completed', { exact: true })).toBeVisible()
 
   await app.mainPage.getByRole('button', { name: 'History', exact: true }).click()

@@ -3,7 +3,9 @@ import type {
   AddOptions,
   AppInfo,
   AppUpdateState,
+  DownloadCategory,
   DownloadInfo,
+  FileChecksumResult,
   EngineInfo,
   NetworkClass,
   PlainFileInfo,
@@ -19,6 +21,17 @@ import type {
 } from '../../main/types.ts'
 import { t, type Language } from './i18n'
 import { buildMediaOptions, defaultHeightFor, looksLikeUrl } from './util/quickAdd.ts'
+import {
+  EMPTY_SELECTION,
+  pruneSelection,
+  selectAll,
+  toggleSelect as toggleSelectPure,
+  type SelectionState
+} from './util/selection.ts'
+import type { CategoryFilter } from './util/categories.ts'
+import type { SortMode } from './util/listView.ts'
+
+export type { SortMode }
 
 export type Filter = 'all' | 'downloading' | 'queued' | 'completed' | 'video' | 'audio' | 'files'
 export type View = 'home' | 'history' | 'settings' | 'assistant' | 'subscriptions'
@@ -149,6 +162,24 @@ interface Store {
   checkSubscriptions: () => Promise<void>
   checkSubscription: (id: string) => Promise<void>
   downloadSubscriptionVideo: (subId: string, video: SubscriptionVideo) => Promise<void>
+  // v1.5 look upgrade: toolbar filter/sort, multi-selection, detail drawer.
+  categoryFilter: CategoryFilter
+  sortMode: SortMode
+  selection: SelectionState
+  detailId: string | null
+  setCategoryFilter: (c: CategoryFilter) => void
+  setSortMode: (m: SortMode) => void
+  toggleSelect: (id: string, orderedIds: string[], shiftKey: boolean) => void
+  selectAllVisible: (visibleIds: string[]) => void
+  clearSelection: () => void
+  openDetail: (id: string) => void
+  closeDetail: () => void
+  batchPause: () => Promise<void>
+  batchResume: () => Promise<void>
+  batchRetry: () => Promise<void>
+  batchRemove: (deleteFile: boolean) => Promise<void>
+  moveSelectedToCategory: (category: DownloadCategory, moveFile: boolean) => Promise<void>
+  verifyChecksum: (id: string, expected?: string | null) => Promise<FileChecksumResult>
 }
 
 // Event listeners + the 5s refresh interval are attached once per renderer
@@ -159,6 +190,10 @@ let listenersAttached = false
 export const useStore = create<Store>()((set, get) => ({
   downloads: [],
   filter: 'all',
+  categoryFilter: 'all',
+  sortMode: 'queue',
+  selection: EMPTY_SELECTION,
+  detailId: null,
   view: 'home',
   settings: null,
   appInfo: null,
@@ -295,7 +330,13 @@ export const useStore = create<Store>()((set, get) => ({
                 totalBytes: p.totalBytes,
                 speedBps: p.speedBps,
                 etaSeconds: p.etaSeconds,
-                status: p.status
+                status: p.status,
+                // v1.5: aria2 piece map + engine detail for the chunk-map line.
+                pieceBitfield: p.pieceBitfield ?? d.pieceBitfield,
+                numPieces: p.numPieces ?? d.numPieces,
+                pieceLength: p.pieceLength ?? d.pieceLength,
+                connections: p.connections ?? d.connections,
+                seeders: p.seeders ?? d.seeders
               }
             : d
         )
@@ -377,7 +418,14 @@ export const useStore = create<Store>()((set, get) => ({
   refresh: async () => {
     try {
       const downloads = await window.dovira.listDownloads()
-      set({ downloads })
+      set((s) => ({
+        downloads,
+        selection: pruneSelection(
+          s.selection,
+          downloads.map((d) => d.id)
+        ),
+        detailId: s.detailId && downloads.some((d) => d.id === s.detailId) ? s.detailId : null
+      }))
     } catch {
       // Keep the current list on a transient failure.
     }
@@ -407,6 +455,66 @@ export const useStore = create<Store>()((set, get) => ({
   },
   retry: async (id: string) => {
     await window.dovira.retryDownload(id)
+  },
+  // --- v1.5 look upgrade actions ---
+  setCategoryFilter: (c) => set({ categoryFilter: c }),
+  setSortMode: (m) => set({ sortMode: m }),
+  toggleSelect: (id, orderedIds, shiftKey) =>
+    set((s) => ({ selection: toggleSelectPure(s.selection, id, orderedIds, shiftKey) })),
+  selectAllVisible: (visibleIds) => set((s) => ({ selection: selectAll(s.selection, visibleIds) })),
+  clearSelection: () => set({ selection: EMPTY_SELECTION }),
+  openDetail: (id) => set({ detailId: id }),
+  closeDetail: () => set({ detailId: null }),
+  batchPause: async () => {
+    const { downloads, selection } = get()
+    const ids = downloads
+      .filter((d) => selection.selected.includes(d.id) && d.status === 'downloading')
+      .map((d) => d.id)
+    await Promise.all(ids.map((id) => window.dovira.pauseDownload(id)))
+    await get().refresh()
+  },
+  batchResume: async () => {
+    const { downloads, selection } = get()
+    const ids = downloads
+      .filter((d) => selection.selected.includes(d.id) && d.status === 'paused')
+      .map((d) => d.id)
+    await Promise.all(ids.map((id) => window.dovira.resumeDownload(id)))
+    await get().refresh()
+  },
+  batchRetry: async () => {
+    const { downloads, selection } = get()
+    const ids = downloads
+      .filter(
+        (d) =>
+          selection.selected.includes(d.id) && (d.status === 'failed' || d.status === 'cancelled')
+      )
+      .map((d) => d.id)
+    await Promise.all(ids.map((id) => window.dovira.retryDownload(id)))
+    await get().refresh()
+  },
+  batchRemove: async (deleteFile) => {
+    const ids = [...get().selection.selected]
+    for (const id of ids) await window.dovira.removeDownload(id, deleteFile)
+    set({ selection: EMPTY_SELECTION })
+    await get().refresh()
+  },
+  moveSelectedToCategory: async (category, moveFile) => {
+    const ids = [...get().selection.selected]
+    if (ids.length === 0) return
+    const res = await window.dovira.moveToCategory(ids, category, moveFile)
+    await get().refresh()
+    get().showToast('toast.movedCategory', { n: res.updated, category })
+  },
+  verifyChecksum: async (id, expected) => {
+    const res = await window.dovira.verifyChecksum(id, expected ?? null)
+    if (res.ok && res.sha256) {
+      set((s) => ({
+        downloads: s.downloads.map((d) =>
+          d.id === id ? { ...d, sha256: res.sha256, sha256CheckedAt: res.checkedAt } : d
+        )
+      }))
+    }
+    return res
   },
   togglePin: async (id: string) => {
     await window.dovira.togglePin(id)

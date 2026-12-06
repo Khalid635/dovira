@@ -15,6 +15,13 @@ export type DownloadStatus =
 
 export type DownloadKind = 'file' | 'video' | 'audio'
 
+/** v1.5: organizer categories (mirrors smart/categorize.ts CATEGORIES). */
+export type DownloadCategory =
+  'Video' | 'Music' | 'Documents' | 'Archives' | 'Programs' | 'Images' | 'Others'
+
+/** v1.5: accent picker choices. 'green' is the DOVIRA brand default. */
+export type AccentId = 'green' | 'blue' | 'violet' | 'orange' | 'pink' | 'system'
+
 export interface DownloadInfo {
   id: string
   url: string
@@ -57,6 +64,21 @@ export interface DownloadInfo {
    * settings.speedLimitKBps. Persisted (DB migration v4).
    */
   speedLimitKBps: number
+  /** v1.5: organizer category (persisted; drives the category filter). */
+  category: DownloadCategory
+  /** v1.5: SHA-256 of the completed file, once the user verifies it. */
+  sha256: string | null
+  sha256CheckedAt: number | null
+  /** Runtime only: aria2 hex piece bitfield (bit i = piece i downloaded). */
+  pieceBitfield: string | null
+  /** Runtime only: aria2 piece count / piece size / live connections. */
+  numPieces: number
+  pieceLength: number
+  connections: number
+  /** Runtime only: torrent seeders currently connected (aria2 numSeeders). */
+  seeders: number
+  /** Runtime only: auto-retries used so far this session. */
+  retryCount: number
 }
 
 export type CookieBrowser = 'none' | 'chrome' | 'edge' | 'firefox' | 'brave'
@@ -71,6 +93,8 @@ export interface Settings {
   connectionsPerDownload: number
   language: 'en' | 'bn'
   theme: 'dark' | 'light' | 'system'
+  /** v1.5: accent color family. Brand green is the default in both themes. */
+  accent: AccentId
   /** v0.7.0: one-time flag — flips a stored 'dark' theme to the new Mint light default once. */
   themeMigrated070: boolean
   /** Default video quality cap: '2160' | '1080' | '720' | '480' | '360'. */
@@ -201,6 +225,25 @@ export interface ProgressEvent {
   status: DownloadStatus
   /** Issue #7: Smart Download network class at the time of this event. */
   networkClass?: NetworkClass
+  /** v1.5: aria2 piece map + engine detail (aria2 rows only). */
+  pieceBitfield?: string | null
+  numPieces?: number
+  pieceLength?: number
+  connections?: number
+  seeders?: number
+}
+
+/** v1.5: result of a user-triggered SHA-256 verification of a completed file. */
+export interface FileChecksumResult {
+  ok: boolean
+  /** Computed SHA-256 (lowercase hex), null when it could not be computed. */
+  sha256: string | null
+  /** The expected hash the user pasted, normalized; null when none was given. */
+  expected: string | null
+  /** True/false when an expected hash was given; null otherwise. */
+  matches: boolean | null
+  checkedAt: number
+  error?: string
 }
 
 export interface StatusEvent {
@@ -365,6 +408,8 @@ export interface AddOptions {
   totalBytes?: number | null
   /** Phase 7: false = the caller already decided the filename (Add dialog preview); otherwise main applies smart naming. */
   applySmartName?: boolean
+  /** v1.5: explicit organizer category (batch draft cards); wins over the rules. */
+  category?: DownloadCategory | null
 }
 
 export interface EngineInfo {
@@ -463,7 +508,8 @@ export interface LocalApiHooks {
  * v1.2.0: one self-check row from the Setup & diagnostics section.
  * detailKey is an i18n key; the renderer translates it with detailParams.
  */
-export type DiagnosticId = 'localApi' | 'ytdlp' | 'aria2' | 'extension' | 'downloadDir' | 'binaries' | 'engineAutoUpdate'
+export type DiagnosticId =
+  'localApi' | 'ytdlp' | 'aria2' | 'extension' | 'downloadDir' | 'binaries' | 'engineAutoUpdate'
 export type DiagnosticStatus = 'ok' | 'warn' | 'fail'
 export type DiagnosticFix = 'updateYtdlp' | 'openSetup' | 'chooseFolder'
 

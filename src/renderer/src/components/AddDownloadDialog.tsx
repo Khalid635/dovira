@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { AddOptions, PlainFileInfo, VideoInfo } from '../../../main/types'
+import type { AddOptions, DownloadCategory, PlainFileInfo, VideoInfo } from '../../../main/types'
 import { useStore, useT } from '../store'
 import { formatBytes, formatEta } from '../util/format'
 import { buildMediaOptions } from '../util/quickAdd'
 import { pickSubtitles } from '../util/autoPick'
 import { IconAlert, IconClose, IconFolder } from './icons'
+import { CATEGORY_LIST, folderForCategory, guessCategory } from '../util/categories'
 
 const HEIGHTS = [2160, 1080, 720, 480, 360]
 const BITRATES = ['320', '192', '128']
@@ -73,7 +74,7 @@ function parseClipTime(s: string): number | null {
   return null
 }
 
-/** Phase 4: one batch line after "Check links". */
+/** Phase 4: one batch line after "Check links". v1.5: draft-card fields. */
 interface BatchLine {
   url: string
   status: 'pending' | 'checking' | 'ready' | 'failed'
@@ -82,6 +83,11 @@ interface BatchLine {
   info?: VideoInfo
   plainFile?: PlainFileInfo
   error?: string
+  /** v1.5 draft card: include this line when starting the batch. */
+  selected: boolean
+  /** v1.5 draft card: category (routes the folder + the persisted tag). */
+  category: DownloadCategory
+  sizeBytes?: number | null
 }
 
 export default function AddDownloadDialog(): React.JSX.Element {
@@ -281,7 +287,8 @@ export default function AddDownloadDialog(): React.JSX.Element {
   // A subtitles request for a language with no subs would fail the whole
   // download in yt-dlp — drop it instead, with the hint below.
   const effectiveSubtitles = subtitles && subsAvailable
-  const readyCount = batchLines.filter((l) => l.status === 'ready').length
+  // v1.5: only ticked draft cards start; the footer counts those.
+  const readyCount = batchLines.filter((l) => l.status === 'ready' && l.selected).length
   // Issue #6: the exact conditions of the footer Download button — the
   // Ctrl+Enter shortcut only fires when the button would be enabled.
   const submitDisabled =
@@ -734,7 +741,14 @@ export default function AddDownloadDialog(): React.JSX.Element {
     ]
     if (urls.length === 0 || batchChecking) return
     setBatchChecking(true)
-    setBatchLines(urls.map((url) => ({ url, status: 'checking' })))
+    setBatchLines(
+      urls.map((url) => ({
+        url,
+        status: 'checking' as const,
+        selected: false,
+        category: 'Others' as const
+      }))
+    )
     const results: BatchLine[] = []
     for (let i = 0; i < urls.length; i += 5) {
       const chunk = urls.slice(i, i + 5)
@@ -747,7 +761,9 @@ export default function AddDownloadDialog(): React.JSX.Element {
                 url: e.url,
                 status: 'ready' as const,
                 title: e.title,
-                kind: 'video' as const
+                kind: 'video' as const,
+                selected: true,
+                category: guessCategory(e.title, 'video')
               }))
             }
             if (res.ok && res.info) {
@@ -758,7 +774,9 @@ export default function AddDownloadDialog(): React.JSX.Element {
                   status: 'ready' as const,
                   title: res.info.title,
                   kind: hasVideo ? ('video' as const) : ('audio' as const),
-                  info: res.info
+                  info: res.info,
+                  selected: true,
+                  category: guessCategory(res.info.title, hasVideo ? 'video' : 'audio')
                 }
               ]
             }
@@ -769,7 +787,10 @@ export default function AddDownloadDialog(): React.JSX.Element {
                   status: 'ready' as const,
                   title: res.plainFile.filename,
                   kind: 'file' as const,
-                  plainFile: res.plainFile
+                  plainFile: res.plainFile,
+                  selected: true,
+                  category: guessCategory(res.plainFile.filename, 'file'),
+                  sizeBytes: res.plainFile.size
                 }
               ]
             }
@@ -779,20 +800,43 @@ export default function AddDownloadDialog(): React.JSX.Element {
                   url: u,
                   status: 'ready' as const,
                   title: res.torrent.name,
-                  kind: 'file' as const
+                  kind: 'file' as const,
+                  selected: true,
+                  category: guessCategory(res.torrent.name, 'file')
                 }
               ]
             }
-            return [{ url: u, status: 'failed' as const, error: res.error ?? 'unknown' }]
+            return [
+              {
+                url: u,
+                status: 'failed' as const,
+                error: res.error ?? 'unknown',
+                selected: false,
+                category: 'Others' as const
+              }
+            ]
           } catch {
-            return [{ url: u, status: 'failed' as const, error: 'unknown' }]
+            return [
+              {
+                url: u,
+                status: 'failed' as const,
+                error: 'unknown',
+                selected: false,
+                category: 'Others' as const
+              }
+            ]
           }
         })
       )
       results.push(...settled.flat())
       setBatchLines([
         ...results.slice(0, 200),
-        ...urls.slice(i + 5).map((url) => ({ url, status: 'checking' as const }))
+        ...urls.slice(i + 5).map((url) => ({
+          url,
+          status: 'checking' as const,
+          selected: false,
+          category: 'Others' as const
+        }))
       ])
     }
     setBatchLines(results.slice(0, 200))
@@ -802,14 +846,19 @@ export default function AddDownloadDialog(): React.JSX.Element {
   // Phase 4: batch "Download all" — videos at the Settings default quality,
   // audio-only URLs as 320kbps MP3, plain files + torrents via addDownload.
   const submitBatch = async (): Promise<void> => {
-    const ready = batchLines.filter((l) => l.status === 'ready')
+    const ready = batchLines.filter((l) => l.status === 'ready' && l.selected)
     if (ready.length === 0 || busy) return
     setBusy(true)
     let added = 0
     for (const line of ready) {
       try {
         if (line.kind === 'file') {
-          const res = await window.dovira.addDownload(line.url, saveDir ? saveDir : undefined)
+          const folder = settings
+            ? folderForCategory(settings, line.category)
+            : saveDir || undefined
+          const res = await window.dovira.addDownload(line.url, folder, {
+            category: line.category
+          })
           if (res.ok) added++
         } else {
           const isAudio = line.kind === 'audio'
@@ -830,7 +879,12 @@ export default function AddDownloadDialog(): React.JSX.Element {
             autoSubs: false,
             thumbnailOnly: false,
             useArchive: settings?.playlistSkipDownloaded ?? false,
-            savePath: saveDir ? `${saveDir}\\${name}` : name,
+            savePath: settings
+              ? `${folderForCategory(settings, line.category)}\\${name}`
+              : saveDir
+                ? `${saveDir}\\${name}`
+                : name,
+            category: line.category,
             filename: name,
             title: line.title ?? null,
             thumbnailUrl: line.info?.thumbnail ?? null
@@ -966,24 +1020,79 @@ export default function AddDownloadDialog(): React.JSX.Element {
               </button>
             </div>
             {batchLines.length > 0 && (
-              <div className="max-h-[220px] space-y-1 overflow-y-auto pr-1">
+              <div className="max-h-[300px] space-y-2 overflow-y-auto pr-1">
+                <div className="text-[12px] text-[var(--muted)]">{t('dialog.batchDraftHint')}</div>
                 {batchLines.map((l, i) => (
                   <div
                     key={`${l.url}-${i}`}
-                    className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[13px]"
+                    data-testid="batch-draft-card"
+                    className={`batch-draft-card ${l.status === 'ready' && !l.selected ? 'batch-draft-off' : ''}`}
                   >
-                    <span className="min-w-0 flex-1 truncate" title={l.title ?? l.url}>
-                      {l.title ?? l.url}
-                    </span>
-                    <span className="shrink-0 text-[var(--muted)]">
-                      {l.status === 'checking'
-                        ? '…'
-                        : l.status === 'ready'
-                          ? t('dialog.batchReady')
+                    <input
+                      type="checkbox"
+                      checked={l.selected}
+                      disabled={l.status !== 'ready'}
+                      onChange={(e) =>
+                        setBatchLines((prev) =>
+                          prev.map((x, xi) => (xi === i ? { ...x, selected: e.target.checked } : x))
+                        )
+                      }
+                      aria-label={t('selection.select')}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-medium" title={l.title ?? l.url}>
+                        {l.title ?? l.url}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--muted)]">
+                        <span className="truncate" title={l.url}>
+                          {l.url}
+                        </span>
+                        {l.sizeBytes ? <span>{formatBytes(l.sizeBytes)}</span> : null}
+                        {l.status === 'ready' && settings ? (
+                          <span
+                            className="truncate"
+                            title={folderForCategory(settings, l.category)}
+                          >
+                            {folderForCategory(settings, l.category)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                    {l.status === 'ready' ? (
+                      <select
+                        className="input selection-select"
+                        value={l.category}
+                        onChange={(e) =>
+                          setBatchLines((prev) =>
+                            prev.map((x, xi) =>
+                              xi === i ? { ...x, category: e.target.value as DownloadCategory } : x
+                            )
+                          )
+                        }
+                        aria-label={t('drawer.category')}
+                      >
+                        {CATEGORY_LIST.map((c) => (
+                          <option key={c} value={c}>
+                            {t(`category.${c}`)}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="shrink-0 text-[12px] text-[var(--muted)]">
+                        {l.status === 'checking'
+                          ? '…'
                           : l.status === 'failed'
-                            ? t('dialog.batchFailed')
+                            ? `${t('dialog.batchFailed')} · ${t(errorKey(l.error ?? null))}`
                             : ''}
-                    </span>
+                      </span>
+                    )}
+                    <button
+                      className="icon-btn icon-btn-sm shrink-0"
+                      title={t('card.remove')}
+                      onClick={() => setBatchLines((prev) => prev.filter((_, xi) => xi !== i))}
+                    >
+                      <IconClose size={13} />
+                    </button>
                   </div>
                 ))}
               </div>

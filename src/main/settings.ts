@@ -11,6 +11,7 @@ export const DEFAULT_SETTINGS: Settings = {
   connectionsPerDownload: 8,
   language: 'bn',
   theme: 'light',
+  accent: 'green',
   /** v0.7.0: one-time migration flag (see SettingsManager). */
   themeMigrated070: false,
   defaultVideoQuality: '1080',
@@ -100,6 +101,9 @@ function normalizeSettings(next: Settings): Settings {
   if (next.language !== 'en' && next.language !== 'bn') next.language = 'bn'
   if (next.theme !== 'dark' && next.theme !== 'light' && next.theme !== 'system') {
     next.theme = 'light'
+  }
+  if (!['green', 'blue', 'violet', 'orange', 'pink', 'system'].includes(next.accent)) {
+    next.accent = 'green'
   }
   next.themeMigrated070 = next.themeMigrated070 === true
   next.defaultVideoQuality = clampQuality(next.defaultVideoQuality)

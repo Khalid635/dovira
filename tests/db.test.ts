@@ -38,7 +38,9 @@ describe('DoviraDb', () => {
       filename: 'f.zip',
       savePath: join(dir, 'f.zip'),
       kind: 'file',
-      status: (over['status'] as 'completed' | 'downloading' | 'queued' | 'paused' | 'failed' | 'cancelled') ?? 'queued',
+      status:
+        (over['status'] as
+          'completed' | 'downloading' | 'queued' | 'paused' | 'failed' | 'cancelled') ?? 'queued',
       totalBytes: (over['totalBytes'] as number) ?? 1000,
       doneBytes: (over['doneBytes'] as number) ?? 0,
       createdAt: (over['createdAt'] as number) ?? 1000,
@@ -49,7 +51,7 @@ describe('DoviraDb', () => {
     return id
   }
 
-  it('fresh db: migrations to v5, settings empty, subscriptions table works', () => {
+  it('fresh db: migrations to v6, settings empty, subscriptions table works', () => {
     assert.equal(db.getSetting('anything'), null)
     assert.deepEqual(db.listDownloads(), [])
     assert.deepEqual(db.listSubscriptions(), [])
@@ -58,7 +60,7 @@ describe('DoviraDb', () => {
       user_version: number
     }
     raw.close()
-    assert.equal(row.user_version, 5)
+    assert.equal(row.user_version, 6)
   })
 
   it('insert + get round-trip: defaults (engine aria2, sortOrder=createdAt, pinned false)', () => {
@@ -118,7 +120,12 @@ describe('DoviraDb', () => {
     assert.equal(d.sortOrder, 42)
     assert.equal(d.speedLimitKBps, 512)
     assert.equal(d.pinned, true)
-    db.updateDownload('dl-full', { status: 'completed', doneBytes: 5000, completedAt: 3000, pinned: false })
+    db.updateDownload('dl-full', {
+      status: 'completed',
+      doneBytes: 5000,
+      completedAt: 3000,
+      pinned: false
+    })
     const d2 = db.getDownload('dl-full')
     assert.equal(d2?.status, 'completed')
     assert.equal(d2?.doneBytes, 5000)
@@ -145,7 +152,12 @@ describe('DoviraDb', () => {
   })
 
   it('findCompletedDuplicate: same URL completed; live rows excluded; remote+format match; NULLs never match', () => {
-    insertMinimal({ id: 'done-url', url: 'https://x.example/a.zip', status: 'completed', completedAt: 500 })
+    insertMinimal({
+      id: 'done-url',
+      url: 'https://x.example/a.zip',
+      status: 'completed',
+      completedAt: 500
+    })
     insertMinimal({ id: 'live-url', url: 'https://x.example/b.zip', status: 'downloading' })
     insertMinimal({
       id: 'done-remote',
@@ -188,7 +200,10 @@ describe('DoviraDb', () => {
     insertMinimal({ id: 'k3', status: 'downloading' })
     assert.equal(db.clearHistory(), 3)
     assert.deepEqual(
-      db.listDownloads().map((d) => d.id).sort(),
+      db
+        .listDownloads()
+        .map((d) => d.id)
+        .sort(),
       ['k1', 'k2', 'k3']
     )
     assert.equal(db.clearHistory(), 0)
@@ -229,7 +244,9 @@ describe('DoviraDb', () => {
     db.updateSubscription('sub-1', {
       lastVideoId: 'v2',
       lastCheckedAt: 999,
-      pending: [{ id: 'v2', title: 'New', url: 'https://youtu.be/v2', duration: 30, thumbnail: null }]
+      pending: [
+        { id: 'v2', title: 'New', url: 'https://youtu.be/v2', duration: 30, thumbnail: null }
+      ]
     })
     const s1 = db.getSubscription('sub-1')
     assert.equal(s1?.lastVideoId, 'v2')
@@ -250,7 +267,7 @@ describe('DoviraDb', () => {
     )
   })
 
-  it('opening a v1 database migrates to v5 and leaves a .bak backup', () => {
+  it('opening a v1 database migrates to v6 and leaves a .bak backup', () => {
     const v1Path = join(dir, 'v1.db')
     const raw = new DatabaseSync(v1Path)
     raw.exec(`
@@ -266,9 +283,11 @@ describe('DoviraDb', () => {
       CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       PRAGMA user_version = 1;
     `)
-    raw.prepare(
-      "INSERT INTO downloads (id, url, filename, save_path, status, total_bytes, done_bytes, created_at) VALUES ('old-1', 'https://x.example/old.zip', 'old.zip', ?, 'completed', 10, 10, 50)"
-    ).run(join(dir, 'old.zip'))
+    raw
+      .prepare(
+        "INSERT INTO downloads (id, url, filename, save_path, status, total_bytes, done_bytes, created_at) VALUES ('old-1', 'https://x.example/old.zip', 'old.zip', ?, 'completed', 10, 10, 50)"
+      )
+      .run(join(dir, 'old.zip'))
     raw.close()
     const migrated = new DoviraDb(v1Path)
     try {

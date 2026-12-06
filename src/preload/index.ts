@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { AssistantAnswer } from '../main/smart/assistant.ts'
 import type {
   AddOptions,
@@ -8,6 +8,7 @@ import type {
   DownloadInfo,
   EngineInfo,
   ExtensionApiStatus,
+  FileChecksumResult,
   ExtensionDownloadRequest,
   GrabberScanResult,
   PlainFileInfo,
@@ -28,7 +29,7 @@ export interface DoviraAPI {
   addDownload(
     url: string,
     saveDir?: string,
-    opts?: { skipDuplicateCheck?: boolean }
+    opts?: { skipDuplicateCheck?: boolean; category?: string | null }
   ): Promise<{ ok: boolean; id?: string; error?: string }>
   fetchInfo(
     url: string,
@@ -55,6 +56,16 @@ export interface DoviraAPI {
   cancelDownload(id: string): Promise<boolean>
   removeDownload(id: string, deleteFile: boolean): Promise<boolean>
   retryDownload(id: string): Promise<boolean>
+  /** v1.5: dropped .torrent files - path from a File + queue it. */
+  getPathForFile(file: File): string
+  addTorrentFile(path: string): Promise<{ ok: boolean; id?: string; error?: string }>
+  // v1.5: SHA-256 verification + batch move-to-category.
+  verifyChecksum(id: string, expected?: string | null): Promise<FileChecksumResult>
+  moveToCategory(
+    ids: string[],
+    category: string,
+    moveFile: boolean
+  ): Promise<{ updated: number; fileMoved: number; failed: number }>
   // Next-level: pin to the top of the queue (persisted).
   togglePin(id: string): Promise<boolean | null>
   // Next-level: stop a live-stream recording and KEEP the .ts file.
@@ -194,6 +205,12 @@ const api: DoviraAPI = {
   removeDownload: (id: string, deleteFile: boolean) =>
     ipcRenderer.invoke('dovira:downloads:remove', id, deleteFile),
   retryDownload: (id: string) => ipcRenderer.invoke('dovira:downloads:retry', id),
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
+  addTorrentFile: (path: string) => ipcRenderer.invoke('dovira:downloads:addTorrentFile', path),
+  verifyChecksum: (id: string, expected?: string | null) =>
+    ipcRenderer.invoke('dovira:downloads:verifyChecksum', id, expected ?? null),
+  moveToCategory: (ids: string[], category: string, moveFile: boolean) =>
+    ipcRenderer.invoke('dovira:downloads:moveToCategory', ids, category, moveFile),
   // Next-level
   togglePin: (id: string) => ipcRenderer.invoke('dovira:downloads:togglePin', id),
   stopRecording: (id: string) => ipcRenderer.invoke('dovira:downloads:stopRecording', id),

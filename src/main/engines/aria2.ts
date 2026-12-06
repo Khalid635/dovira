@@ -10,6 +10,14 @@ export interface Aria2Status {
   downloadSpeed: string
   uploadSpeed: string
   connections: string
+  /** v1.5: hex piece bitfield + piece geometry (drives the chunk-map line). */
+  bitfield?: string
+  numPieces?: string
+  pieceLength?: string
+  /** v1.5: torrent swarm detail for the drawer. */
+  numSeeders?: string
+  seeder?: string
+  infoHash?: string
   errorCode?: string
   errorMessage?: string
   /** Magnet links: when the metadata download completes, aria2 starts the
@@ -211,6 +219,11 @@ export class Aria2Manager {
   ): Promise<string> {
     const uris = mirrorUris(url, mirrors)
     return this.rpc<string>('aria2.addUri', [uris, options])
+  }
+
+  /** v1.5: add a local .torrent file (base64 contents) - drop-overlay path. */
+  async addTorrent(base64: string, options: Record<string, string | string[]>): Promise<string> {
+    return this.rpc<string>('aria2.addTorrent', [base64, [], options])
   }
 
   async tellStatus(gid: string): Promise<Aria2Status> {

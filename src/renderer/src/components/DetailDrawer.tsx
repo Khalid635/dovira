@@ -1,0 +1,372 @@
+import { useEffect, useState } from 'react'
+import { useStore, useT } from '../store'
+import { formatBytes, formatEta, formatSpeed, formatTime, errorKey } from '../util/format'
+import { speedGraphPolyline } from '../util/graph'
+import { countDownloadedPieces, percentOf } from '../util/pieces'
+import { CATEGORY_LIST, categoryOf } from '../util/categories'
+import type { DownloadCategory, DownloadInfo, FileChecksumResult } from '../../../main/types'
+import ChunkMap from './ChunkMap'
+import {
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconExternal,
+  IconFolder,
+  IconGauge,
+  IconPause,
+  IconPlay,
+  IconRetry,
+  IconShield,
+  IconTrash
+} from './icons'
+
+// Stable empty samples reference (see DownloadCard: a fresh [] per render
+// would loop useSyncExternalStore into React #185).
+const EMPTY_SPEED_SAMPLES: number[] = []
+
+function CopyRow({
+  label,
+  value,
+  mono = false
+}: {
+  label: string
+  value: string
+  mono?: boolean
+}): React.JSX.Element {
+  const [copied, setCopied] = useState(false)
+  return (
+    <div className="drawer-row">
+      <span className="drawer-row-label">{label}</span>
+      <span className={`drawer-row-value ${mono ? 'font-mono' : ''}`} title={value}>
+        {value}
+      </span>
+      <button
+        className="icon-btn icon-btn-sm"
+        title={label}
+        onClick={() => {
+          void navigator.clipboard.writeText(value).then(() => {
+            setCopied(true)
+            window.setTimeout(() => setCopied(false), 1200)
+          })
+        }}
+      >
+        {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+      </button>
+    </div>
+  )
+}
+
+/**
+ * v1.5: task detail drawer. Everything the old expanded card carried,
+ * plus the new engine truth: piece map, connections, seeders, retries,
+ * category move, and SHA-256 verification. Slides in from the right;
+ * Esc or the backdrop closes it.
+ */
+export default function DetailDrawer(): React.JSX.Element | null {
+  const d = useStore((s) => s.downloads.find((x) => x.id === s.detailId) ?? null)
+  if (!d) return null
+  // Keyed by id: switching rows remounts the body, so its local state
+  // (checksum result, category pick) starts from the new row.
+  return <DrawerBody key={d.id} d={d} />
+}
+
+function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
+  const t = useT()
+  const closeDetail = useStore((s) => s.closeDetail)
+  const samples = useStore((s) => s.speedHistory[d.id] ?? EMPTY_SPEED_SAMPLES)
+  const pause = useStore((s) => s.pause)
+  const resume = useStore((s) => s.resume)
+  const retry = useStore((s) => s.retry)
+  const remove = useStore((s) => s.remove)
+  const verifyChecksum = useStore((s) => s.verifyChecksum)
+  const settings = useStore((s) => s.settings)
+  const setDownloadSpeedLimit = useStore((s) => s.setDownloadSpeedLimit)
+  const [expected, setExpected] = useState('')
+  const [checksum, setChecksum] = useState<FileChecksumResult | null>(null)
+  const [checksumBusy, setChecksumBusy] = useState(false)
+  const [category, setCategory] = useState<DownloadCategory>(() => categoryOf(d))
+  const [moveFile, setMoveFile] = useState(true)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') closeDetail()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [closeDetail])
+
+  const pct = percentOf(d.doneBytes, d.totalBytes)
+  const piecesDone = countDownloadedPieces(d.pieceBitfield, d.numPieces)
+  const isTorrent =
+    d.url.startsWith('magnet:') || d.url.toLowerCase().split('?')[0].endsWith('.torrent')
+  const effLimit = d.speedLimitKBps > 0 ? d.speedLimitKBps : (settings?.speedLimitKBps ?? 0)
+
+  const runChecksum = (): void => {
+    setChecksumBusy(true)
+    void verifyChecksum(d.id, expected.trim() ? expected.trim() : null)
+      .then((res) => setChecksum(res))
+      .finally(() => setChecksumBusy(false))
+  }
+
+  const applyCategory = (): void => {
+    void window.dovira.moveToCategory([d.id], category, moveFile).then(() => {
+      void useStore.getState().refresh()
+    })
+  }
+
+  return (
+    <>
+      <div className="drawer-backdrop" onClick={closeDetail} />
+      <aside className="detail-drawer" data-testid="detail-drawer" aria-label={t('drawer.title')}>
+        <div className="drawer-head">
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[15px] font-semibold" title={d.filename}>
+              {d.filename}
+            </div>
+            <div className="mt-0.5 truncate text-[12px] text-[var(--muted)]">
+              {d.title ?? d.site ?? d.url}
+            </div>
+          </div>
+          <span className={`badge badge-${d.status}`}>{t(`status.${d.status}`)}</span>
+          <button className="icon-btn" title={t('drawer.close')} onClick={closeDetail}>
+            <IconClose size={16} />
+          </button>
+        </div>
+
+        <div className="drawer-body">
+          <section className="drawer-section">
+            <div className="drawer-statusline">
+              <span className="text-[20px] font-semibold tabular-nums">
+                {pct === null ? '—' : `${Math.floor(pct)}%`}
+              </span>
+              <span className="text-[12px] tabular-nums text-[var(--muted)]">
+                {formatBytes(d.doneBytes)}
+                {d.totalBytes > 0 ? ` / ${formatBytes(d.totalBytes)}` : ''}
+                {d.status === 'downloading'
+                  ? ` · ${formatSpeed(d.speedBps)} · ETA ${formatEta(d.etaSeconds)}`
+                  : ''}
+              </span>
+            </div>
+            <ChunkMap d={d} buckets={96} tall />
+            {samples.length > 1 && (
+              <div className="mt-3">
+                <div className="mb-1 text-[12px] text-[var(--muted)]">
+                  {t('card.speedGraph')} · {formatSpeed(d.speedBps)}
+                </div>
+                <svg
+                  width="100%"
+                  height="48"
+                  viewBox="0 0 100 48"
+                  preserveAspectRatio="none"
+                  role="img"
+                  aria-label={t('card.speedGraph')}
+                >
+                  <polyline
+                    points={speedGraphPolyline(samples, 100, 48)}
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth="1.5"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </svg>
+              </div>
+            )}
+            <div className="drawer-actions">
+              {d.status === 'downloading' && (
+                <button className="btn btn-sm" onClick={() => void pause(d.id)}>
+                  <IconPause size={14} /> {t('card.pause')}
+                </button>
+              )}
+              {d.status === 'paused' && (
+                <button className="btn btn-primary btn-sm" onClick={() => void resume(d.id)}>
+                  <IconPlay size={14} /> {t('card.resume')}
+                </button>
+              )}
+              {(d.status === 'failed' || d.status === 'cancelled') && (
+                <button className="btn btn-primary btn-sm" onClick={() => void retry(d.id)}>
+                  <IconRetry size={14} /> {t('card.retry')}
+                </button>
+              )}
+              {d.status === 'completed' && (
+                <>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void window.dovira.openFile(d.id)}
+                  >
+                    <IconExternal size={14} /> {t('card.open')}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => void window.dovira.showInFolder(d.id)}
+                  >
+                    <IconFolder size={14} /> {t('card.showInFolder')}
+                  </button>
+                </>
+              )}
+              <button
+                className="btn btn-sm btn-danger-ghost ml-auto"
+                onClick={() => {
+                  void remove(d.id, window.confirm(t('card.confirmDeleteFile'))).then(closeDetail)
+                }}
+              >
+                <IconTrash size={14} /> {t('card.remove')}
+              </button>
+            </div>
+            {d.status === 'failed' && (
+              <div className="drawer-error">
+                {t(errorKey(d.errorCode))}
+                {d.errorMessage && <div className="drawer-error-detail">{d.errorMessage}</div>}
+              </div>
+            )}
+          </section>
+
+          <section className="drawer-section">
+            <h3 className="drawer-section-title">{t('drawer.engine')}</h3>
+            {d.numPieces > 0 ? (
+              <div className="drawer-grid">
+                <span>{t('drawer.pieces')}</span>
+                <span className="tabular-nums">
+                  {piecesDone} / {d.numPieces}
+                  {d.pieceLength > 0 ? ` · ${formatBytes(d.pieceLength)}` : ''}
+                </span>
+                <span>{t('drawer.connections')}</span>
+                <span className="tabular-nums">{d.connections}</span>
+                {isTorrent && (
+                  <>
+                    <span>{t('drawer.seeders')}</span>
+                    <span className="tabular-nums">{d.seeders}</span>
+                  </>
+                )}
+                <span>{t('drawer.retries')}</span>
+                <span className="tabular-nums">{d.retryCount}</span>
+              </div>
+            ) : (
+              <p className="drawer-note">{t('drawer.noPieces')}</p>
+            )}
+            {!isTorrent && (
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--muted)]">
+                  <IconGauge size={13} /> {t('download.speedLimit')}
+                </span>
+                <div className="seg-tabs" role="group" aria-label={t('download.speedLimit')}>
+                  <button
+                    type="button"
+                    className={`seg-tab ${d.speedLimitKBps === 0 ? 'seg-tab-active' : ''}`}
+                    onClick={() => void setDownloadSpeedLimit(d.id, 0)}
+                  >
+                    {t('download.speedLimitGlobal')}
+                  </button>
+                  {[100, 500, 1024].map((kbps) => (
+                    <button
+                      key={kbps}
+                      type="button"
+                      className={`seg-tab ${d.speedLimitKBps === kbps ? 'seg-tab-active' : ''}`}
+                      onClick={() => void setDownloadSpeedLimit(d.id, kbps)}
+                    >
+                      {formatSpeed(kbps * 1024)}
+                    </button>
+                  ))}
+                </div>
+                {effLimit > 0 && (
+                  <span className="badge badge-downloading">
+                    {t('status.limited')} · {formatSpeed(effLimit * 1024)}
+                  </span>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="drawer-section">
+            <h3 className="drawer-section-title">{t('drawer.file')}</h3>
+            <CopyRow label={t('card.url')} value={d.url} />
+            <CopyRow label={t('dialog.saveTo')} value={d.savePath} />
+            <div className="drawer-grid">
+              <span>{t('card.format')}</span>
+              <span>{d.formatLabel ?? '—'}</span>
+              <span>{t('card.size')}</span>
+              <span>{d.totalBytes > 0 ? formatBytes(d.totalBytes) : t('status.unknownSize')}</span>
+              <span>{t('card.added')}</span>
+              <span>{d.createdAt ? formatTime(d.createdAt) : '—'}</span>
+              {d.completedAt && (
+                <>
+                  <span>{t('status.completed')}</span>
+                  <span>{formatTime(d.completedAt)}</span>
+                </>
+              )}
+            </div>
+            <div className="drawer-category">
+              <span className="drawer-row-label">{t('drawer.category')}</span>
+              <select
+                className="input selection-select"
+                value={category}
+                onChange={(e) => setCategory(e.target.value as DownloadCategory)}
+                aria-label={t('drawer.category')}
+              >
+                {CATEGORY_LIST.map((c) => (
+                  <option key={c} value={c}>
+                    {t(`category.${c}`)}
+                  </option>
+                ))}
+              </select>
+              <label className="selection-check">
+                <input
+                  type="checkbox"
+                  checked={moveFile}
+                  onChange={(e) => setMoveFile(e.target.checked)}
+                />
+                {t('selection.moveFile')}
+              </label>
+              <button className="btn btn-primary btn-sm" onClick={applyCategory}>
+                {t('selection.move')}
+              </button>
+            </div>
+          </section>
+
+          {d.status === 'completed' && (
+            <section className="drawer-section">
+              <h3 className="drawer-section-title">
+                <IconShield size={14} /> {t('drawer.checksum')}
+              </h3>
+              <p className="drawer-note">{t('drawer.checksumHint')}</p>
+              <input
+                className="input mt-2 w-full font-mono text-[12px]"
+                placeholder={t('drawer.expectedHash')}
+                value={expected}
+                onChange={(e) => setExpected(e.target.value)}
+                aria-label={t('drawer.expectedHash')}
+              />
+              <button
+                className="btn btn-primary btn-sm mt-2"
+                data-testid="verify-sha256"
+                disabled={checksumBusy}
+                onClick={runChecksum}
+              >
+                <IconShield size={14} />
+                {checksumBusy ? t('drawer.verifying') : t('drawer.verify')}
+              </button>
+              {(checksum?.sha256 ?? d.sha256) && (
+                <div className="drawer-sha" data-testid="sha256-result">
+                  <CopyRow label="SHA-256" value={(checksum?.sha256 ?? d.sha256) as string} mono />
+                  {checksum?.matches === true && (
+                    <span className="badge badge-completed">{t('drawer.hashMatch')}</span>
+                  )}
+                  {checksum?.matches === false && (
+                    <span className="badge badge-failed">{t('drawer.hashMismatch')}</span>
+                  )}
+                  {checksum && checksum.matches === null && (
+                    <span className="badge badge-completed">{t('drawer.hashComputed')}</span>
+                  )}
+                </div>
+              )}
+              {checksum && !checksum.ok && (
+                <div className="drawer-error">
+                  {t(`drawer.checksumError.${checksum.error ?? 'read-failed'}`)}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </aside>
+    </>
+  )
+}

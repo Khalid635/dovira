@@ -3,6 +3,9 @@ import type { DownloadInfo } from '../../../main/types'
 import { useStore, useT } from '../store'
 import { formatBytes, formatEta, formatSpeed, formatTime, errorKey } from '../util/format'
 import { speedGraphPolyline } from '../util/graph'
+import { percentOf } from '../util/pieces'
+import { categoryOf } from '../util/categories'
+import ChunkMap from './ChunkMap'
 import {
   IconAudio,
   IconCheck,
@@ -11,42 +14,33 @@ import {
   IconDownload,
   IconExternal,
   IconFolder,
-  IconGauge,
+  IconInfo,
+  IconMagnet,
   IconPause,
   IconPin,
   IconPlay,
   IconRetry,
+  IconShield,
   IconStop,
   IconTrash,
   IconVideo
 } from './icons'
 import PreviewPlayer from './PreviewPlayer'
 
-// Stable empty speed history — the selector below MUST return the same
+// Stable empty speed history - the selector below MUST return the same
 // reference when a download has no samples yet. `?? []` allocates a new
 // array on every call, and useSyncExternalStore treats each one as a
 // changed snapshot, forcing re-renders until React throws #185
 // (maximum update depth) and unmounts the whole tree. That blanked the
-// app the moment any download was added (found 2026-11-22 in the v0.7.0
-// verification; the bug predates the redesign — it was never caught
-// because no earlier check rendered a download card in the UI).
+// app the moment any download was added (found 2026-11-22).
 const EMPTY_SPEED_SAMPLES: number[] = []
-
-const STATUS_BADGE: Record<string, string> = {
-  downloading: 'badge-downloading',
-  paused: 'badge-paused',
-  queued: 'badge-queued',
-  processing: 'badge-processing',
-  completed: 'badge-completed',
-  failed: 'badge-failed',
-  cancelled: 'badge-cancelled'
-}
 
 interface DownloadCardProps {
   d: DownloadInfo
-  /** Phase 3: rank in the start order (queued/paused only) — drives "Waiting #n" + Move to top. */
+  /** Rank in the start order (queued/paused only) - drives "Waiting #n". */
   queuePosition?: number
-  /** Phase 3: drag-and-drop queue reorder (App wires the handlers). */
+  selected: boolean
+  onToggleSelect: (shiftKey: boolean) => void
   draggable?: boolean
   dragging?: boolean
   onDragStart?: () => void
@@ -54,9 +48,18 @@ interface DownloadCardProps {
   onDropOn?: () => void
 }
 
+/**
+ * v1.5 compact task row (~72px): selection checkbox, file icon/thumbnail,
+ * two-line text (name + muted status sentence), percentage + sparkline
+ * (DOVIRA's edge - kept), one accent primary action + ghost icon buttons,
+ * and the chunk-map line fused to the bottom edge. Details live in the
+ * drawer; the row stays one fixed height so the list can virtualize.
+ */
 export default function DownloadCard({
   d,
   queuePosition,
+  selected,
+  onToggleSelect,
   draggable = false,
   dragging = false,
   onDragStart,
@@ -70,14 +73,16 @@ export default function DownloadCard({
   const remove = useStore((s) => s.remove)
   const retry = useStore((s) => s.retry)
   const moveToTop = useStore((s) => s.moveToTop)
-  // Next-level: pin / stop-recording / preview.
   const togglePin = useStore((s) => s.togglePin)
   const stopRecording = useStore((s) => s.stopRecording)
   const getPreviewUrl = useStore((s) => s.previewUrl)
+  const openDetail = useStore((s) => s.openDetail)
+  const settings = useStore((s) => s.settings)
   const [previewSrc, setPreviewSrc] = useState<string | null>(null)
-  // Next-level: a live-stream recording is a yt-dlp row whose state
-  // has liveRecord set — it gets a Stop button (keep the .ts file)
-  // and a red REC badge instead of the normal Pause.
+  const samples = useStore((s) => s.speedHistory[d.id] ?? EMPTY_SPEED_SAMPLES)
+
+  // A live-stream recording is a yt-dlp row whose state has liveRecord
+  // set - it gets a Stop button (keep the file) and a REC badge.
   const isLiveRecord = (() => {
     try {
       return (JSON.parse(d.ytdlpState ?? '{}') as { liveRecord?: boolean }).liveRecord === true
@@ -85,161 +90,186 @@ export default function DownloadCard({
       return false
     }
   })()
-  const isPreviewable = d.status === 'completed' && (d.kind === 'video' || d.kind === 'audio')
-  // Phase 3: speed samples for the expanded card's graph.
-  const samples = useStore((s) => s.speedHistory[d.id] ?? EMPTY_SPEED_SAMPLES)
-  const [expanded, setExpanded] = useState(false)
-  // Phase 7: effective limit — the card's own limit wins, else the global one.
-  const settings = useStore((s) => s.settings)
-  const setDownloadSpeedLimit = useStore((s) => s.setDownloadSpeedLimit)
-  const effLimit = d.speedLimitKBps > 0 ? d.speedLimitKBps : (settings?.speedLimitKBps ?? 0)
-  // Phase 7: torrents are aria2 rows whose URL is a magnet: link or a
-  // .torrent file — the per-download limit is untested for them, so the
-  // control stays hidden (the global limit still applies via aria2).
   const isTorrent =
     d.url.startsWith('magnet:') || d.url.toLowerCase().split('?')[0].endsWith('.torrent')
-
-  const pct = d.totalBytes > 0 ? Math.min(100, Math.round((d.doneBytes / d.totalBytes) * 100)) : 0
-  const statusKey = `status.${d.status}`
+  const isPreviewable = d.status === 'completed' && (d.kind === 'video' || d.kind === 'audio')
+  const effLimit = d.speedLimitKBps > 0 ? d.speedLimitKBps : (settings?.speedLimitKBps ?? 0)
+  const pct = percentOf(d.doneBytes, d.totalBytes)
 
   const handleRemove = (): void => {
-    if (window.confirm(t('card.confirmDeleteFile'))) {
-      void remove(d.id, true)
-    } else {
-      void remove(d.id, false)
-    }
+    void remove(d.id, window.confirm(t('card.confirmDeleteFile')))
   }
 
-  const kindIcon =
-    d.kind === 'video' ? (
-      <IconVideo size={18} />
-    ) : d.kind === 'audio' ? (
-      <IconAudio size={18} />
-    ) : (
-      <IconDownload size={18} />
-    )
+  const kindIcon = isTorrent ? (
+    <IconMagnet size={18} />
+  ) : d.kind === 'video' ? (
+    <IconVideo size={18} />
+  ) : d.kind === 'audio' ? (
+    <IconAudio size={18} />
+  ) : (
+    <IconDownload size={18} />
+  )
+
+  // The muted second line: one status sentence per state.
+  const meta = ((): string => {
+    switch (d.status) {
+      case 'downloading': {
+        const parts = [formatSpeed(d.speedBps), `ETA ${formatEta(d.etaSeconds)}`]
+        if (d.totalBytes > 0)
+          parts.push(`${formatBytes(d.doneBytes)} / ${formatBytes(d.totalBytes)}`)
+        else parts.push(`${formatBytes(d.doneBytes)} · ${t('status.unknownSize')}`)
+        if (d.connections > 0) parts.push(t('card.connections', { n: d.connections }))
+        return parts.join(' · ')
+      }
+      case 'paused':
+        return d.totalBytes > 0
+          ? `${t('status.paused')} · ${formatBytes(d.doneBytes)} / ${formatBytes(d.totalBytes)}`
+          : t('status.paused')
+      case 'queued':
+        return queuePosition ? t('status.waiting', { n: queuePosition }) : t('status.queued')
+      case 'completed':
+        return d.completedAt
+          ? `${t('status.completed')} · ${formatBytes(d.totalBytes || d.doneBytes)} · ${formatTime(d.completedAt)}`
+          : t('status.completed')
+      case 'failed':
+        return t(errorKey(d.errorCode))
+      case 'cancelled':
+        return t('status.cancelled')
+      default:
+        return t(`status.${d.status}`)
+    }
+  })()
 
   return (
     <div
-      className={`card card-download ${expanded ? 'card-download-expanded' : ''} ${
-        dragging ? 'opacity-50' : ''
-      }`}
+      className={`dl-card ${selected ? 'dl-card-selected' : ''} ${dragging ? 'opacity-50' : ''}`}
+      data-testid="download-card"
+      data-download-id={d.id}
       draggable={draggable}
       onDragStart={(e) => {
         e.dataTransfer.effectAllowed = 'move'
         onDragStart?.()
       }}
       onDragEnd={onDragEnd}
+      onDragOver={(e) => {
+        if (draggable) {
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'move'
+        }
+      }}
+      onDrop={(e) => {
+        if (draggable) {
+          e.preventDefault()
+          e.stopPropagation()
+          onDropOn?.()
+        }
+      }}
+      onClick={() => openDetail(d.id)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') openDetail(d.id)
+      }}
     >
-      <div
-        className="dl-grid cursor-pointer"
-        onClick={() => setExpanded((v) => !v)}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') setExpanded((v) => !v)
-        }}
-        onDragOver={(e) => {
-          if (draggable) {
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'move'
-          }
-        }}
-        onDrop={(e) => {
-          if (draggable) {
-            e.preventDefault()
-            e.stopPropagation()
-            onDropOn?.()
-          }
-        }}
+      <label
+        className="dl-check"
+        onClick={(e) => e.stopPropagation()}
+        title={t('selection.select')}
       >
-        {/* Thumbnail (real video art when available) over the kind icon. */}
-        <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-[var(--surface-2)]">
-          <div className="flex h-full w-full items-center justify-center text-[var(--accent)]">
-            {kindIcon}
-          </div>
-          {d.thumbnailUrl && (
-            <img
-              src={d.thumbnailUrl}
-              alt=""
-              className="thumb absolute inset-0 h-full w-full"
-              onError={(e) => {
-                ;(e.target as HTMLImageElement).style.display = 'none'
-              }}
-            />
-          )}
+        <input
+          type="checkbox"
+          data-testid="select-checkbox"
+          checked={selected}
+          onChange={(e) => onToggleSelect((e.nativeEvent as MouseEvent).shiftKey)}
+          aria-label={t('selection.select')}
+        />
+      </label>
+
+      <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-[var(--surface-2)]">
+        <div className="flex h-full w-full items-center justify-center text-[var(--accent)]">
+          {kindIcon}
         </div>
-        <div className="min-w-0">
-          <div className="truncate text-[14px] font-medium" title={d.filename}>
+        {d.thumbnailUrl && (
+          <img
+            src={d.thumbnailUrl}
+            alt=""
+            className="thumb absolute inset-0 h-full w-full"
+            onError={(e) => {
+              ;(e.target as HTMLImageElement).style.display = 'none'
+            }}
+          />
+        )}
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <span className="truncate text-[14px] font-medium" title={d.filename}>
             {d.filename}
-          </div>
-          <div className="mt-0.5 truncate text-[12px] text-[var(--muted)]">{d.site ?? d.url}</div>
-        </div>
-        <div className="text-right text-[12px] tabular-nums text-[var(--muted)]">
-          {d.totalBytes > 0 ? formatBytes(d.totalBytes) : t('status.unknownSize')}
-        </div>
-        <div>
-          <span className={`badge ${STATUS_BADGE[d.status] ?? ''}`}>{t(statusKey)}</span>
+          </span>
           {d.pinned && (
-            <span className="badge badge-pinned ml-1" title={t('card.pinned')}>
+            <span className="badge badge-pinned" title={t('card.pinned')}>
               <IconPin size={11} />
             </span>
           )}
           {isLiveRecord && (d.status === 'downloading' || d.status === 'processing') && (
-            <span className="badge badge-rec ml-1">● {t('card.recording')}</span>
+            <span className="badge badge-rec">● {t('card.recording')}</span>
+          )}
+          {d.status === 'downloading' && effLimit > 0 && (
+            <span className="badge badge-downloading">{t('status.limited')}</span>
+          )}
+          {d.sha256 && (
+            <span className="badge badge-completed" title={t('card.verified')}>
+              <IconShield size={11} />
+            </span>
           )}
         </div>
-        <div className="text-right text-[12px] tabular-nums text-[var(--muted)]">
-          {d.status === 'downloading' ? (
-            <span>
-              {effLimit > 0 && (
-                <span className="badge badge-downloading mr-1">{t('status.limited')}</span>
-              )}
-              {formatSpeed(d.speedBps)} · ETA {formatEta(d.etaSeconds)}
-            </span>
-          ) : d.status === 'queued' && queuePosition ? (
-            <span>{t('status.waiting', { n: queuePosition })}</span>
-          ) : d.status === 'completed' && d.completedAt ? (
+        <div
+          className={`mt-0.5 truncate text-[12px] tabular-nums ${
+            d.status === 'failed' ? 'text-[var(--danger)]' : 'text-[var(--muted)]'
+          }`}
+          title={meta}
+        >
+          {meta}
+        </div>
+      </div>
+
+      <div className="dl-pct">
+        {d.status === 'downloading' && samples.length > 1 && (
+          <svg
+            width="56"
+            height="18"
+            viewBox="0 0 56 18"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label={t('card.speedGraph')}
+            className="dl-spark"
+          >
+            <polyline
+              points={speedGraphPolyline(samples, 56, 18)}
+              fill="none"
+              stroke="var(--accent)"
+              strokeWidth="1.5"
+              vectorEffect="non-scaling-stroke"
+            />
+          </svg>
+        )}
+        <span className="tabular-nums">
+          {d.status === 'completed' ? (
             <span className="inline-flex items-center gap-1 text-[var(--success)]">
-              <IconCheck size={13} />
-              {formatTime(d.completedAt)}
+              <IconCheck size={14} /> 100%
             </span>
-          ) : d.totalBytes > 0 ? (
-            <span>{pct}%</span>
+          ) : pct === null ? (
+            '—'
           ) : (
-            <span>—</span>
+            `${Math.floor(pct)}%`
           )}
-        </div>
-        <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
-          {d.status === 'downloading' && (
-            <>
-              {isLiveRecord ? (
-                <button
-                  className="icon-btn icon-btn-danger"
-                  title={t('card.stopRecording')}
-                  onClick={() => void stopRecording(d.id)}
-                >
-                  <IconStop size={15} />
-                </button>
-              ) : (
-                <button
-                  className="icon-btn"
-                  title={t('card.pause')}
-                  onClick={() => void pause(d.id)}
-                >
-                  <IconPause size={15} />
-                </button>
-              )}
-              <button
-                className="icon-btn"
-                title={t('card.cancel')}
-                onClick={() => void cancel(d.id)}
-              >
-                <IconClose size={15} />
-              </button>
-            </>
-          )}
-          {d.status === 'processing' && isLiveRecord && (
+        </span>
+        <span className="dl-category">{t(`category.${categoryOf(d)}`)}</span>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+        {d.status === 'downloading' &&
+          (isLiveRecord ? (
             <button
               className="icon-btn icon-btn-danger"
               title={t('card.stopRecording')}
@@ -247,277 +277,115 @@ export default function DownloadCard({
             >
               <IconStop size={15} />
             </button>
-          )}
-          {d.status === 'paused' && (
-            <>
-              <button
-                className="icon-btn icon-btn-accent"
-                title={t('card.resume')}
-                onClick={() => void resume(d.id)}
-              >
-                <IconPlay size={15} />
-              </button>
-              <button
-                className={`icon-btn ${d.pinned ? 'icon-btn-accent' : ''}`}
-                title={d.pinned ? t('card.unpin') : t('card.pin')}
-                onClick={() => void togglePin(d.id)}
-              >
-                <IconPin size={15} />
-              </button>
-              {queuePosition !== undefined && queuePosition > 1 && (
-                <button
-                  className="icon-btn"
-                  title={t('card.moveToTop')}
-                  onClick={() => void moveToTop(d.id)}
-                >
-                  <IconChevronUp size={15} />
-                </button>
-              )}
-              <button
-                className="icon-btn"
-                title={t('card.cancel')}
-                onClick={() => void cancel(d.id)}
-              >
-                <IconClose size={15} />
-              </button>
-            </>
-          )}
-          {d.status === 'queued' && (
-            <>
-              <button
-                className={`icon-btn ${d.pinned ? 'icon-btn-accent' : ''}`}
-                title={d.pinned ? t('card.unpin') : t('card.pin')}
-                onClick={() => void togglePin(d.id)}
-              >
-                <IconPin size={15} />
-              </button>
-              {queuePosition !== undefined && queuePosition > 1 && (
-                <button
-                  className="icon-btn"
-                  title={t('card.moveToTop')}
-                  onClick={() => void moveToTop(d.id)}
-                >
-                  <IconChevronUp size={15} />
-                </button>
-              )}
-              <button
-                className="icon-btn"
-                title={t('card.cancel')}
-                onClick={() => void cancel(d.id)}
-              >
-                <IconClose size={15} />
-              </button>
-            </>
-          )}
-          {d.status === 'failed' && (
-            <>
-              <button
-                className="icon-btn icon-btn-accent"
-                title={t('card.retry')}
-                onClick={() => void retry(d.id)}
-              >
-                <IconRetry size={15} />
-              </button>
-              <button
-                className="icon-btn icon-btn-danger"
-                title={t('card.remove')}
-                onClick={handleRemove}
-              >
-                <IconTrash size={15} />
-              </button>
-            </>
-          )}
-          {d.status === 'completed' && (
-            <>
-              {isPreviewable && (
-                <button
-                  className="icon-btn icon-btn-accent"
-                  title={t('preview.title')}
-                  onClick={() => {
-                    void getPreviewUrl(d.id).then((url) => {
-                      if (url) setPreviewSrc(url)
-                    })
-                  }}
-                >
-                  <IconPlay size={15} />
-                </button>
-              )}
-              <button
-                className="icon-btn"
-                title={t('card.open')}
-                onClick={() => void window.dovira.openFile(d.id)}
-              >
-                <IconExternal size={15} />
-              </button>
-              <button
-                className="icon-btn"
-                title={t('card.showInFolder')}
-                onClick={() => void window.dovira.showInFolder(d.id)}
-              >
-                <IconFolder size={15} />
-              </button>
-              <button
-                className="icon-btn icon-btn-danger"
-                title={t('card.remove')}
-                onClick={handleRemove}
-              >
-                <IconTrash size={15} />
-              </button>
-            </>
-          )}
-          {d.status === 'cancelled' && (
-            <>
-              <button
-                className="icon-btn icon-btn-accent"
-                title={t('card.retry')}
-                onClick={() => void retry(d.id)}
-              >
-                <IconRetry size={15} />
-              </button>
-              <button
-                className="icon-btn icon-btn-danger"
-                title={t('card.remove')}
-                onClick={handleRemove}
-              >
-                <IconTrash size={15} />
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-
-      <div className="progress-track mt-2">
-        <div
-          className={`progress-fill ${d.status === 'paused' ? 'progress-fill-paused' : ''} ${
-            d.status === 'failed' ? 'progress-fill-failed' : ''
-          } ${d.totalBytes === 0 && d.status === 'downloading' ? 'progress-fill-indeterminate' : ''}`}
-          style={{
-            width: d.totalBytes > 0 ? `${pct}%` : d.status === 'downloading' ? '30%' : '0%'
-          }}
-        />
-      </div>
-
-      <div className="mt-1.5 flex items-center gap-3 text-[12px] tabular-nums text-[var(--muted)]">
-        {d.totalBytes > 0 ? (
-          <span>
-            {pct}% · {formatBytes(d.doneBytes)} / {formatBytes(d.totalBytes)}
-          </span>
-        ) : (
-          <span>
-            {formatBytes(d.doneBytes)} · {t('status.unknownSize')}
-          </span>
+          ) : (
+            <button className="icon-btn" title={t('card.pause')} onClick={() => void pause(d.id)}>
+              <IconPause size={15} />
+            </button>
+          ))}
+        {d.status === 'processing' && isLiveRecord && (
+          <button
+            className="icon-btn icon-btn-danger"
+            title={t('card.stopRecording')}
+            onClick={() => void stopRecording(d.id)}
+          >
+            <IconStop size={15} />
+          </button>
         )}
-        {d.status === 'failed' && (
-          <span className="text-[var(--danger)]">
-            {t(errorKey(d.errorCode))}
-            {d.errorCode === 'network' && (
-              <span className="block text-[var(--muted)]">{t('error.resumeNote')}</span>
+        {d.status === 'paused' && (
+          <button
+            className="icon-btn icon-btn-primary"
+            title={t('card.resume')}
+            onClick={() => void resume(d.id)}
+          >
+            <IconPlay size={15} />
+          </button>
+        )}
+        {(d.status === 'failed' || d.status === 'cancelled') && (
+          <button
+            className="icon-btn icon-btn-primary"
+            title={t('card.retry')}
+            onClick={() => void retry(d.id)}
+          >
+            <IconRetry size={15} />
+          </button>
+        )}
+        {d.status === 'completed' && isPreviewable && (
+          <button
+            className="icon-btn icon-btn-primary"
+            title={t('preview.title')}
+            onClick={() => {
+              void getPreviewUrl(d.id).then((url) => {
+                if (url) setPreviewSrc(url)
+              })
+            }}
+          >
+            <IconPlay size={15} />
+          </button>
+        )}
+        {(d.status === 'paused' || d.status === 'queued') && (
+          <>
+            <button
+              className={`icon-btn ${d.pinned ? 'icon-btn-accent' : ''}`}
+              title={d.pinned ? t('card.unpin') : t('card.pin')}
+              onClick={() => void togglePin(d.id)}
+            >
+              <IconPin size={15} />
+            </button>
+            {queuePosition !== undefined && queuePosition > 1 && (
+              <button
+                className="icon-btn"
+                title={t('card.moveToTop')}
+                onClick={() => void moveToTop(d.id)}
+              >
+                <IconChevronUp size={15} />
+              </button>
             )}
-          </span>
+          </>
+        )}
+        {d.status === 'completed' && (
+          <>
+            <button
+              className="icon-btn"
+              title={t('card.open')}
+              onClick={() => void window.dovira.openFile(d.id)}
+            >
+              <IconExternal size={15} />
+            </button>
+            <button
+              className="icon-btn"
+              title={t('card.showInFolder')}
+              onClick={() => void window.dovira.showInFolder(d.id)}
+            >
+              <IconFolder size={15} />
+            </button>
+          </>
+        )}
+        <button
+          className="icon-btn"
+          data-testid="details-button"
+          title={t('card.details')}
+          onClick={() => openDetail(d.id)}
+        >
+          <IconInfo size={15} />
+        </button>
+        {(d.status === 'downloading' || d.status === 'paused' || d.status === 'queued') && (
+          <button className="icon-btn" title={t('card.cancel')} onClick={() => void cancel(d.id)}>
+            <IconClose size={15} />
+          </button>
+        )}
+        {(d.status === 'failed' || d.status === 'completed' || d.status === 'cancelled') && (
+          <button
+            className="icon-btn icon-btn-danger"
+            title={t('card.remove')}
+            onClick={handleRemove}
+          >
+            <IconTrash size={15} />
+          </button>
         )}
       </div>
 
-      {expanded && (
-        <div className="mt-2 border-t border-[var(--border)] pt-2 text-[12px]">
-          {d.title && <div className="mb-1 break-all font-medium">{d.title}</div>}
-          {/* Phase 3: speed graph — last 60 samples, only while downloading. */}
-          {d.status === 'downloading' && samples.length > 0 && (
-            <div className="speed-graph mb-2">
-              <div className="mb-1 text-[var(--muted)]">
-                {t('card.speedGraph')} · {formatSpeed(d.speedBps)}
-              </div>
-              <svg
-                width="100%"
-                height="36"
-                viewBox="0 0 100 36"
-                preserveAspectRatio="none"
-                role="img"
-                aria-label={t('card.speedGraph')}
-              >
-                <polyline
-                  points={speedGraphPolyline(samples, 100, 36)}
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeWidth="1.5"
-                  vectorEffect="non-scaling-stroke"
-                />
-              </svg>
-            </div>
-          )}
-          <div className="grid grid-cols-[110px_minmax(0,1fr)] gap-x-3 gap-y-1 text-[var(--muted)]">
-            <span>{t('card.url')}</span>
-            <span className="break-all">{d.url}</span>
-            <span>{t('dialog.saveTo')}</span>
-            <span className="break-all">{d.savePath}</span>
-            <span>{t('card.format')}</span>
-            <span>{d.formatLabel ?? '—'}</span>
-            <span>{t('card.size')}</span>
-            <span>{d.totalBytes > 0 ? formatBytes(d.totalBytes) : t('status.unknownSize')}</span>
-            <span>{t('card.added')}</span>
-            <span>{d.createdAt ? formatTime(d.createdAt) : '—'}</span>
-          </div>
-          {/* Phase 7: per-download speed limit — torrents excluded (untested). */}
-          {!isTorrent && (
-            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
-              <span className="inline-flex items-center gap-1.5 text-[var(--muted)]">
-                <IconGauge size={13} />
-                {t('download.speedLimit')}
-              </span>
-              <div className="seg-tabs" role="group" aria-label={t('download.speedLimit')}>
-                <button
-                  type="button"
-                  className={`seg-tab ${d.speedLimitKBps === 0 ? 'seg-tab-active' : ''}`}
-                  onClick={() => void setDownloadSpeedLimit(d.id, 0)}
-                >
-                  {t('download.speedLimitGlobal')}
-                </button>
-                {[100, 500, 1024].map((kbps) => (
-                  <button
-                    key={kbps}
-                    type="button"
-                    className={`seg-tab ${d.speedLimitKBps === kbps ? 'seg-tab-active' : ''}`}
-                    onClick={() => void setDownloadSpeedLimit(d.id, kbps)}
-                  >
-                    {formatSpeed(kbps * 1024)}
-                  </button>
-                ))}
-              </div>
-              <label className="flex items-center gap-1 text-[12px] text-[var(--muted)]">
-                <input
-                  key={d.speedLimitKBps}
-                  className="input w-20 py-1 text-[12px]"
-                  type="number"
-                  min={0}
-                  max={1_000_000}
-                  defaultValue={
-                    ![0, 100, 500, 1024].includes(d.speedLimitKBps) && d.speedLimitKBps > 0
-                      ? d.speedLimitKBps
-                      : undefined
-                  }
-                  placeholder={t('settings.speedLimitCustom')}
-                  onBlur={(e) => {
-                    const v = Math.max(
-                      0,
-                      Math.min(1_000_000, Math.floor(Number(e.target.value) || 0))
-                    )
-                    void setDownloadSpeedLimit(d.id, v)
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
-                  }}
-                  aria-label={t('settings.speedLimitCustom')}
-                />
-                KB/s
-              </label>
-              {effLimit > 0 && (
-                <span className="badge badge-downloading">
-                  {t('status.limited')} · {formatSpeed(effLimit * 1024)}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      <ChunkMap d={d} />
+
       {previewSrc && (
         <PreviewPlayer
           src={previewSrc}

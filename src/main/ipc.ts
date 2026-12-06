@@ -95,7 +95,11 @@ export function registerIpc(deps: IpcDeps): void {
       if (typeof url !== 'string') return { ok: false, error: 'invalid-url' }
       const res = await queue.add(url, typeof saveDir === 'string' ? saveDir : undefined, {
         skipDuplicateCheck:
-          (opts as { skipDuplicateCheck?: unknown } | null)?.skipDuplicateCheck === true
+          (opts as { skipDuplicateCheck?: unknown } | null)?.skipDuplicateCheck === true,
+        category:
+          typeof (opts as { category?: unknown } | null)?.category === 'string'
+            ? ((opts as { category?: unknown }).category as string)
+            : null
       })
       // Dialog-first extension flow: a plain file / torrent the dialog
       // just confirmed carries per-link headers (User-Agent / Referer /
@@ -121,8 +125,35 @@ export function registerIpc(deps: IpcDeps): void {
   ipcMain.handle('dovira:downloads:remove', (_e, id: unknown, deleteFile: unknown) =>
     typeof id === 'string' ? queue.remove(id, deleteFile === true) : false
   )
+  ipcMain.handle('dovira:downloads:addTorrentFile', (_e, path: unknown) =>
+    typeof path === 'string' ? queue.addTorrentFile(path) : { ok: false, error: 'invalid-url' }
+  )
   ipcMain.handle('dovira:downloads:retry', (_e, id: unknown) =>
     typeof id === 'string' ? queue.retry(id) : false
+  )
+  // v1.5: SHA-256 verification + batch move-to-category.
+  ipcMain.handle('dovira:downloads:verifyChecksum', (_e, id: unknown, expected: unknown) =>
+    typeof id === 'string'
+      ? queue.verifyChecksum(id, typeof expected === 'string' ? expected : null)
+      : {
+          ok: false,
+          sha256: null,
+          expected: null,
+          matches: null,
+          checkedAt: Date.now(),
+          error: 'not-found'
+        }
+  )
+  ipcMain.handle(
+    'dovira:downloads:moveToCategory',
+    (_e, ids: unknown, category: unknown, moveFile: unknown) =>
+      Array.isArray(ids) && typeof category === 'string'
+        ? queue.moveToCategory(
+            ids.filter((x): x is string => typeof x === 'string'),
+            category,
+            moveFile === true
+          )
+        : { updated: 0, fileMoved: 0, failed: 0 }
   )
   // Next-level: pin a download to the top of the queue (persisted).
   ipcMain.handle('dovira:downloads:togglePin', (_e, id: unknown) =>

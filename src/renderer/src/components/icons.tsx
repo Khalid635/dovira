@@ -329,3 +329,70 @@ export function IconBell(props: IconProps): React.JSX.Element {
     </Svg>
   )
 }
+
+export function IconCopy(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+      <path d="M10.5 5.5v-1a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4.5v5A1.5 1.5 0 0 0 4 11h1.5" />
+    </Svg>
+  )
+}
+
+export function IconShield(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M8 2.2 3.4 4v3.4c0 3 1.9 5.2 4.6 6.4 2.7-1.2 4.6-3.4 4.6-6.4V4L8 2.2Z" />
+      <path d="m5.9 8 1.5 1.5 2.7-2.9" />
+    </Svg>
+  )
+}
+
+export function IconInfo(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.8" />
+      <path d="M8 7.4v3.4" />
+      <path d="M8 5h.01" />
+    </Svg>
+  )
+}
+
+export function IconTag(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M3 3h5.2L13.5 8.3a1.6 1.6 0 0 1 0 2.3l-2.9 2.9a1.6 1.6 0 0 1-2.3 0L3 8.2V3Z" />
+      <path d="M5.6 5.6h.01" />
+    </Svg>
+  )
+}
+
+export function IconLayers(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M8 2.6 13.4 5 8 7.4 2.6 5 8 2.6Z" />
+      <path d="m2.6 8 5.4 2.4L13.4 8" />
+      <path d="m2.6 11 5.4 2.4 5.4-2.4" />
+    </Svg>
+  )
+}
+
+export function IconMagnet(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M4 2.8v5.4a4 4 0 0 0 8 0V2.8" />
+      <path d="M4 2.8h2.8M9.2 2.8H12" />
+      <path d="M4 5.8h2.8M9.2 5.8H12" />
+    </Svg>
+  )
+}
+
+export function IconImage(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <rect x="2.5" y="3.5" width="11" height="9" rx="1.5" />
+      <circle cx="5.8" cy="6.6" r="1.1" />
+      <path d="m3.5 11.5 3-3 2 2 1.8-1.8 2.2 2.8" />
+    </Svg>
+  )
+}

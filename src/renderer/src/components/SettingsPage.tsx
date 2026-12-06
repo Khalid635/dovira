@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useStore, useT } from '../store'
-import type { ExtensionApiStatus, SchedulerStatus, Settings } from '../../../main/types'
+import type { AccentId, ExtensionApiStatus, SchedulerStatus, Settings } from '../../../main/types'
 import { AVAILABLE_LOCALES, type Language } from '../i18n'
 import { IconCheck } from './icons'
 import { presetIdForTemplate, presetTemplate, type NamePresetId } from '../util/namePresets'
@@ -46,6 +46,16 @@ const MODEL_TEST_REASON_KEYS: Record<string, string> = {
 function modelTestReasonKey(error: string): string {
   return MODEL_TEST_REASON_KEYS[error] ?? 'settings.localModelReasonUnreachable'
 }
+
+/** v1.5: accent picker choices (brand green is the default in both themes). */
+const ACCENTS: { id: AccentId; color: string }[] = [
+  { id: 'green', color: '#22a35f' },
+  { id: 'blue', color: '#5b8cff' },
+  { id: 'violet', color: '#8b7cf6' },
+  { id: 'orange', color: '#e8933a' },
+  { id: 'pink', color: '#e05a8a' },
+  { id: 'system', color: 'linear-gradient(135deg,#22a35f,#5b8cff)' }
+]
 
 const SECTIONS = [
   { id: 'settings-general', labelKey: 'settings.navGeneral' },
@@ -286,15 +296,16 @@ export default function SettingsPage(): React.JSX.Element {
     if (path) set({ cookiesFile: path })
   }
 
+  // v1.5: grouped settings - the nav switches the visible group instead
+  // of anchor-scrolling one long page.
   const scrollTo = (id: string): void => {
     setActiveSection(id)
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
   return (
     <div className="mx-auto flex w-full max-w-[860px] gap-6 p-6">
       {/* Left sub-nav (plan §7.5) — simple anchor scroll, no new routing. */}
-      <nav className="w-[170px] shrink-0">
+      <nav className="w-[170px] shrink-0" data-testid="settings-group-nav">
         <div className="sticky top-0 space-y-0.5">
           {SECTIONS.map((s) => (
             <button
@@ -311,7 +322,11 @@ export default function SettingsPage(): React.JSX.Element {
       <div className="min-w-0 flex-1 space-y-6">
         <h1 className="text-[20px] font-semibold">{t('settings.title')}</h1>
 
-        <section id="settings-general" className="card scroll-mt-6">
+        <section
+          id="settings-general"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-general'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.navGeneral')}</h2>
           </div>
@@ -493,10 +508,38 @@ export default function SettingsPage(): React.JSX.Element {
               </select>
             </label>
           </div>
+
+          {/* v1.5: accent color family - brand green default, token swap. */}
+          <div className="settings-field">
+            <span className="mb-1 block text-[13px] text-[var(--muted)]">
+              {t('settings.accent')}
+            </span>
+            <div className="accent-swatches" role="group" aria-label={t('settings.accent')}>
+              {ACCENTS.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  data-testid="accent-swatch"
+                  data-accent={a.id}
+                  className={`accent-swatch ${settings.accent === a.id ? 'accent-swatch-active' : ''}`}
+                  onClick={() => set({ accent: a.id })}
+                  aria-pressed={settings.accent === a.id}
+                >
+                  <span className="accent-dot" style={{ background: a.color }} />
+                  {t(`settings.accent.${a.id}`)}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.accentHint')}</p>
+          </div>
         </section>
 
         {/* Phase 3: Network — proxy for downloads. */}
-        <section id="settings-network" className="card scroll-mt-6">
+        <section
+          id="settings-network"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-network'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.network')}</h2>
           </div>
@@ -518,7 +561,11 @@ export default function SettingsPage(): React.JSX.Element {
         </section>
 
         {/* Phase 3: Browser & Cookies — login-required downloads. */}
-        <section id="settings-browser" className="card scroll-mt-6">
+        <section
+          id="settings-browser"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-browser'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.browserCookies')}</h2>
           </div>
@@ -613,7 +660,11 @@ export default function SettingsPage(): React.JSX.Element {
         </section>
 
         {/* v1.2.0: Setup & diagnostics — first-run wizard re-run, guided extension install, self-checks. */}
-        <section id="settings-setup" className="card scroll-mt-6">
+        <section
+          id="settings-setup"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-setup'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.setupTitle')}</h2>
           </div>
@@ -635,7 +686,11 @@ export default function SettingsPage(): React.JSX.Element {
         </section>
 
         {/* Phase 3: Scheduler — timed queue start + shutdown/sleep after. */}
-        <section id="settings-scheduler" className="card scroll-mt-6">
+        <section
+          id="settings-scheduler"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-scheduler'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.scheduler')}</h2>
           </div>
@@ -704,7 +759,11 @@ export default function SettingsPage(): React.JSX.Element {
           </div>
         </section>
 
-        <section id="settings-video-audio" className="card scroll-mt-6">
+        <section
+          id="settings-video-audio"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-video-audio'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.videoAudio')}</h2>
           </div>
@@ -854,7 +913,11 @@ export default function SettingsPage(): React.JSX.Element {
         </section>
 
         {/* Phase 7 (v1.0): Smart features — organizer, smart names, duplicates, adaptive download, local model. */}
-        <section id="settings-smart" className="card scroll-mt-6">
+        <section
+          id="settings-smart"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-smart'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.smart')}</h2>
           </div>
@@ -1128,7 +1191,11 @@ export default function SettingsPage(): React.JSX.Element {
           )}
         </section>
 
-        <section id="settings-engines" className="card scroll-mt-6">
+        <section
+          id="settings-engines"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-engines'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.engines')}</h2>
             <button
@@ -1182,7 +1249,11 @@ export default function SettingsPage(): React.JSX.Element {
         {/* Phase 6: app auto-update (electron-updater + GitHub Releases).
             The download is checksum-verified before install — a failed
             verification cancels the update and says so here. */}
-        <section id="settings-app-update" className="card scroll-mt-6">
+        <section
+          id="settings-app-update"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-app-update'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold">{t('settings.appUpdate')}</h2>
             <button
@@ -1230,7 +1301,11 @@ export default function SettingsPage(): React.JSX.Element {
           </div>
         </section>
 
-        <section id="settings-about" className="card scroll-mt-6 text-[13px] text-[var(--muted)]">
+        <section
+          id="settings-about"
+          className="card scroll-mt-6 text-[13px] text-[var(--muted)]"
+          hidden={activeSection !== 'settings-about'}
+        >
           <div className="settings-head">
             <h2 className="text-[14px] font-semibold text-[var(--text)]">{t('settings.about')}</h2>
           </div>
