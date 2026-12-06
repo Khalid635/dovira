@@ -311,6 +311,7 @@ function App(): React.JSX.Element {
                   disabled={pausedVisible.length === 0}
                   onClick={() => void Promise.all(pausedVisible.map((d) => resume(d.id)))}
                   title={t('toolbar.resumeAll')}
+                  aria-label={t('toolbar.resumeAll')}
                 >
                   <IconPlay size={13} /> {t('toolbar.startAll')}
                 </button>
@@ -319,6 +320,7 @@ function App(): React.JSX.Element {
                   disabled={downloadingVisible.length === 0}
                   onClick={() => void Promise.all(downloadingVisible.map((d) => pause(d.id)))}
                   title={t('toolbar.pauseAll')}
+                  aria-label={t('toolbar.pauseAll')}
                 >
                   <IconPause size={13} /> {t('toolbar.pauseAll')}
                 </button>
@@ -361,6 +363,7 @@ function App(): React.JSX.Element {
                     disabled={quickPasteBusy}
                     onClick={() => void quickPasteDownload()}
                     title={t('quickPaste.pasteDownload')}
+                    aria-label={t('quickPaste.pasteDownload')}
                   >
                     <IconDownload size={14} /> {t('quickPaste.pasteDownload')}
                   </button>
@@ -378,6 +381,7 @@ function App(): React.JSX.Element {
                       void Promise.all(completedVisible.map((d) => remove(d.id, false)))
                     }
                     title={t('toolbar.removeCompleted')}
+                    aria-label={t('toolbar.removeCompleted')}
                   >
                     <IconTrash size={14} /> {t('toolbar.removeCompleted')}
                   </button>
