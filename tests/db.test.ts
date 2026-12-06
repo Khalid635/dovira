@@ -37,7 +37,9 @@ describe('DoviraDb', () => {
       url: (over['url'] as string) ?? 'https://x.example/f.zip',
       filename: 'f.zip',
       savePath: join(dir, 'f.zip'),
-      kind: 'file',
+      kind: (over['kind'] as 'file' | 'video' | 'audio') ?? 'file',
+      nameConflict: (over['nameConflict'] as boolean) ?? false,
+      connectionsOverride: (over['connectionsOverride'] as number) ?? 0,
       status:
         (over['status'] as
           'completed' | 'downloading' | 'queued' | 'paused' | 'failed' | 'cancelled') ?? 'queued',
@@ -51,7 +53,7 @@ describe('DoviraDb', () => {
     return id
   }
 
-  it('fresh db: migrations to v6, settings empty, subscriptions table works', () => {
+  it('fresh db: migrations to v7, settings empty, subscriptions table works', () => {
     assert.equal(db.getSetting('anything'), null)
     assert.deepEqual(db.listDownloads(), [])
     assert.deepEqual(db.listSubscriptions(), [])
@@ -60,7 +62,7 @@ describe('DoviraDb', () => {
       user_version: number
     }
     raw.close()
-    assert.equal(row.user_version, 6)
+    assert.equal(row.user_version, 7)
   })
 
   it('insert + get round-trip: defaults (engine aria2, sortOrder=createdAt, pinned false)', () => {
@@ -189,6 +191,42 @@ describe('DoviraDb', () => {
     // NULL remote/format never match, even against a completed NULL row.
     assert.equal(db.findCompletedDuplicate('https://youtu.be/nope', null, null), null)
     assert.equal(db.findCompletedDuplicate('https://youtu.be/nope', 'vid-9', '399'), null)
+  })
+
+  it('findCompletedDuplicate v1.6: kind-aware URL branch (video does not block audio)', () => {
+    insertMinimal({
+      id: 'done-video',
+      url: 'https://youtu.be/song',
+      kind: 'video',
+      formatId: '1080p',
+      status: 'completed',
+      completedAt: 800
+    })
+    // Same URL, audio kind -> NOT a duplicate (the carried bug).
+    assert.equal(db.findCompletedDuplicate('https://youtu.be/song', null, null, 'audio'), null)
+    // Same URL + kind, different format -> not a duplicate either.
+    assert.equal(db.findCompletedDuplicate('https://youtu.be/song', null, '720p', 'video'), null)
+    // Same URL + kind + format -> duplicate.
+    assert.equal(
+      db.findCompletedDuplicate('https://youtu.be/song', null, '1080p', 'video')?.id,
+      'done-video'
+    )
+    // Legacy callers (kind omitted) keep URL-only matching.
+    assert.equal(db.findCompletedDuplicate('https://youtu.be/song', null, null)?.id, 'done-video')
+  })
+
+  it('v1.6 resilience columns round-trip (name_conflict, connections_override)', () => {
+    insertMinimal({ id: 'v16', nameConflict: true, connectionsOverride: 24 })
+    const d = db.getDownload('v16')
+    assert.equal(d?.nameConflict, true)
+    assert.equal(d?.connectionsOverride, 24)
+    db.updateDownload('v16', { nameConflict: false, connectionsOverride: 0 })
+    const d2 = db.getDownload('v16')
+    assert.equal(d2?.nameConflict, false)
+    assert.equal(d2?.connectionsOverride, 0)
+    // Relink persists the URL swap.
+    db.updateDownload('v16', { url: 'https://new.example/v16.zip', site: 'new.example' })
+    assert.equal(db.getDownload('v16')?.url, 'https://new.example/v16.zip')
   })
 
   it('clearHistory removes only finished rows and returns the count', () => {

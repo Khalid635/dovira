@@ -38,6 +38,8 @@ interface DownloadRow {
   category: string | null
   sha256: string | null
   sha256_checked_at: number | null
+  name_conflict: number
+  connections_override: number
   created_at: number
   started_at: number | null
   completed_at: number | null
@@ -82,12 +84,18 @@ export interface DownloadInsert {
   pinned?: boolean
   /** v1.5: organizer category. */
   category?: DownloadCategory
+  /** v1.6: unresolved name conflict + per-task connection tuner. */
+  nameConflict?: boolean
+  connectionsOverride?: number
   createdAt: number
   startedAt?: number | null
   completedAt?: number | null
 }
 
 export interface DownloadPatch {
+  /** v1.6: relink swaps the URL (and its site) in place. */
+  url?: string
+  site?: string | null
   status?: DownloadStatus
   totalBytes?: number
   doneBytes?: number
@@ -111,6 +119,9 @@ export interface DownloadPatch {
   category?: DownloadCategory
   sha256?: string | null
   sha256CheckedAt?: number | null
+  /** v1.6: unresolved name conflict + per-task connection tuner. */
+  nameConflict?: boolean
+  connectionsOverride?: number
 }
 
 /**
@@ -205,6 +216,16 @@ const MIGRATIONS: { version: number; sql: string }[] = [
       ALTER TABLE downloads ADD COLUMN sha256 TEXT;
       ALTER TABLE downloads ADD COLUMN sha256_checked_at INTEGER;
     `
+  },
+  {
+    // v1.6 (Resilience): name-conflict queue flag (the row waits for
+    // the user's overwrite/rename/skip choice across restarts) +
+    // per-task connection tuner (0 = auto).
+    version: 7,
+    sql: `
+      ALTER TABLE downloads ADD COLUMN name_conflict INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE downloads ADD COLUMN connections_override INTEGER NOT NULL DEFAULT 0;
+    `
   }
 ]
 
@@ -242,6 +263,11 @@ function rowToInfo(row: DownloadRow): DownloadInfo {
         : categorize({ filename: row.filename, kind: (row.kind as DownloadKind) || 'file' }),
     sha256: row.sha256 ?? null,
     sha256CheckedAt: row.sha256_checked_at ?? null,
+    nameConflict: row.name_conflict === 1,
+    conflictExistingSize: null,
+    conflictExistingAt: null,
+    conflictOwnedLive: false,
+    connectionsOverride: row.connections_override ?? 0,
     pieceBitfield: null,
     numPieces: 0,
     pieceLength: 0,
@@ -321,8 +347,8 @@ export class DoviraDb {
            total_bytes, done_bytes, error_code, error_message, thumbnail_url,
            site, remote_id, engine, engine_ref, format_id, format_string,
            ytdlp_state, sort_order, speed_limit_kbps, pinned, created_at, started_at, completed_at,
-           category, sha256, sha256_checked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           category, sha256, sha256_checked_at, name_conflict, connections_override)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         d.id,
@@ -353,7 +379,9 @@ export class DoviraDb {
         d.completedAt ?? null,
         d.category ?? null,
         null,
-        null
+        null,
+        d.nameConflict ? 1 : 0,
+        d.connectionsOverride ?? 0
       )
   }
 
@@ -361,6 +389,8 @@ export class DoviraDb {
     const sets: string[] = []
     const values: Array<string | number | null> = []
     const map: [keyof DownloadPatch, string][] = [
+      ['url', 'url'],
+      ['site', 'site'],
       ['status', 'status'],
       ['totalBytes', 'total_bytes'],
       ['doneBytes', 'done_bytes'],
@@ -381,14 +411,16 @@ export class DoviraDb {
       ['pinned', 'pinned'],
       ['category', 'category'],
       ['sha256', 'sha256'],
-      ['sha256CheckedAt', 'sha256_checked_at']
+      ['sha256CheckedAt', 'sha256_checked_at'],
+      ['nameConflict', 'name_conflict'],
+      ['connectionsOverride', 'connections_override']
     ]
     for (const [key, col] of map) {
       if (patch[key] !== undefined) {
         sets.push(`${col} = ?`)
-        // pinned is a boolean in the patch, 0/1 in the DB.
+        // pinned/nameConflict are booleans in the patch, 0/1 in the DB.
         values.push(
-          key === 'pinned'
+          key === 'pinned' || key === 'nameConflict'
             ? (patch[key] as boolean)
               ? 1
               : 0
@@ -413,11 +445,19 @@ export class DoviraDb {
    * they resume instead of duplicating. remote_id/format_id NULLs never
    * match (SQL NULL = NULL is false, and the IS NOT NULL guards make
    * that explicit).
+   *
+   * v1.6 (kind-blind fix): the URL branch now also requires the same
+   * KIND (and, when both sides know a format, the same format). The
+   * same video URL downloaded as 720p video must not block an MP3
+   * audio download, and a 1080p re-download is not a duplicate of the
+   * 720p one. kind=null keeps the old URL-only behavior for callers
+   * that genuinely don't know the kind yet.
    */
   findCompletedDuplicate(
     url: string,
     remoteId: string | null,
-    formatId: string | null
+    formatId: string | null,
+    kind: DownloadKind | null = null
   ): {
     id: string
     url: string
@@ -430,10 +470,15 @@ export class DoviraDb {
       .prepare(
         `SELECT id, url, filename, save_path, total_bytes, completed_at FROM downloads
          WHERE status = 'completed'
-           AND (url = ? OR (remote_id = ? AND remote_id IS NOT NULL AND format_id = ? AND format_id IS NOT NULL))
+           AND (
+             (url = ?
+               AND (? IS NULL OR kind = ?)
+               AND (? IS NULL OR format_id IS NULL OR format_id = ?))
+             OR (remote_id = ? AND remote_id IS NOT NULL AND format_id = ? AND format_id IS NOT NULL)
+           )
          ORDER BY completed_at DESC LIMIT 1`
       )
-      .get(url, remoteId, formatId) as unknown as
+      .get(url, kind, kind, formatId, formatId, remoteId, formatId) as unknown as
       | {
           id: string
           url: string

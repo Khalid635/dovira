@@ -723,8 +723,14 @@ describe('QueueManager', () => {
     } as never)
     assert.equal(res.ok, true)
     const id = res.id as string
+    // v1.6: the existing file no longer forces a silent (1) suffix —
+    // the row waits in the name-conflict queue for the user's choice.
+    assert.equal(q.get(id)?.nameConflict, true)
+    assert.equal(q.get(id)?.status, 'queued')
+    const resolved = await q.resolveNameConflict(id, 'rename')
+    assert.equal(resolved.ok, true)
     assert.equal(await waitFor(() => q.get(id)?.status === 'downloading'), true)
-    // The existing file forces a (1) suffix on the new download.
+    // Rename chose the (1) suffix, exactly as the old silent path did.
     const actualPath = q.get(id)?.savePath as string
     assert.equal(actualPath, join(dir, 'Video', 'Film (1).mp4'))
     writeFileSync(actualPath, 'x'.repeat(1234))

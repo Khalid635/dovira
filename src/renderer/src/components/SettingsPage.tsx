@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react'
 import { useStore, useT } from '../store'
-import type { AccentId, ExtensionApiStatus, SchedulerStatus, Settings } from '../../../main/types'
+import type {
+  AccentId,
+  ExtensionApiStatus,
+  ImpersonateStatus,
+  SchedulerStatus,
+  Settings
+} from '../../../main/types'
 import { AVAILABLE_LOCALES, type Language } from '../i18n'
 import { IconCheck } from './icons'
 import { presetIdForTemplate, presetTemplate, type NamePresetId } from '../util/namePresets'
@@ -99,6 +105,15 @@ export default function SettingsPage(): React.JSX.Element {
   const [tokenCopied, setTokenCopied] = useState(false)
   const [tokenRegenerated, setTokenRegenerated] = useState(false)
   // Phase 7 (v1.0): Smart — local-model test state + live template preview.
+  // v1.6: mirror templates edit buffer + impersonation status.
+  const [mirrorText, setMirrorText] = useState<string | null>(null)
+  const [impersonate, setImpersonate] = useState<ImpersonateStatus | null>(null)
+  useEffect(() => {
+    void window.dovira
+      .impersonateStatus()
+      .then(setImpersonate)
+      .catch(() => setImpersonate(null))
+  }, [])
   const [modelTesting, setModelTesting] = useState(false)
   const [modelTest, setModelTest] = useState<{ ok: boolean; error?: string } | null>(null)
   const [templatePreview, setTemplatePreview] = useState('')
@@ -558,6 +573,49 @@ export default function SettingsPage(): React.JSX.Element {
             </label>
             <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.proxyHint')}</p>
           </div>
+          {/* v1.6: GitHub/HF mirror race — user-configured mirror
+              templates; empty = original-only (no built-in proxies). */}
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+              <input
+                type="checkbox"
+                checked={settings.mirrorRaceEnabled}
+                onChange={(e) => set({ mirrorRaceEnabled: e.target.checked })}
+                data-testid="mirror-race-toggle"
+              />
+              {t('settings.mirrorRace')}
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.mirrorRaceHint')}</p>
+          </div>
+          <div className="settings-field">
+            <label className="block">
+              <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                {t('settings.mirrorTemplates')}
+              </span>
+              <textarea
+                className="input w-full font-mono text-[12px]"
+                rows={3}
+                placeholder="https://mirror.example/{url}"
+                value={mirrorText ?? settings.mirrorTemplates.join('\n')}
+                onChange={(e) => setMirrorText(e.target.value)}
+                onBlur={() => {
+                  if (mirrorText !== null) {
+                    set({
+                      mirrorTemplates: mirrorText
+                        .split('\n')
+                        .map((l) => l.trim())
+                        .filter(Boolean)
+                    })
+                    setMirrorText(null)
+                  }
+                }}
+                data-testid="mirror-templates"
+              />
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">
+              {t('settings.mirrorTemplatesHint')}
+            </p>
+          </div>
         </section>
 
         {/* Phase 3: Browser & Cookies — login-required downloads. */}
@@ -778,7 +836,7 @@ export default function SettingsPage(): React.JSX.Element {
                 value={settings.defaultVideoQuality}
                 onChange={(e) => set({ defaultVideoQuality: e.target.value })}
               >
-                {['2160', '1080', '720', '480', '360'].map((q) => (
+                {['2160', '1440', '1080', '720', '480', '360'].map((q) => (
                   <option key={q} value={q}>
                     {q}p
                   </option>
@@ -1243,6 +1301,32 @@ export default function SettingsPage(): React.JSX.Element {
               />
               {t('settings.autoUpdateEngines')}
             </label>
+          </div>
+          {/* v1.6: yt-dlp browser impersonation (curl_cffi). The
+              toggle only takes effect when the bundled yt-dlp lists
+              impersonation targets; the status line says which. */}
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+              <input
+                type="checkbox"
+                checked={settings.ytdlpImpersonate}
+                disabled={impersonate !== null && !impersonate.supported}
+                onChange={(e) => set({ ytdlpImpersonate: e.target.checked })}
+                data-testid="impersonate-toggle"
+              />
+              {t('settings.impersonate')}
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.impersonateHint')}</p>
+            {impersonate && (
+              <p className="mt-1 text-[12px] text-[var(--muted)]" data-testid="impersonate-status">
+                {impersonate.supported
+                  ? t('settings.impersonateSupported', {
+                      n: impersonate.targets.length,
+                      target: impersonate.active ?? '—'
+                    })
+                  : t('settings.impersonateUnsupported')}
+              </p>
+            )}
           </div>
         </section>
 

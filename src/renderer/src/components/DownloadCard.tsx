@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { DownloadInfo } from '../../../main/types'
 import { useStore, useT } from '../store'
 import { formatBytes, formatEta, formatSpeed, formatTime, errorKey } from '../util/format'
+import { errorActionKey } from '../util/errorActions'
 import { speedGraphPolyline } from '../util/graph'
 import { percentOf } from '../util/pieces'
 import { categoryOf } from '../util/categories'
@@ -126,13 +127,18 @@ export default function DownloadCard({
           ? `${t('status.paused')} · ${formatBytes(d.doneBytes)} / ${formatBytes(d.totalBytes)}`
           : t('status.paused')
       case 'queued':
+        // v1.6: a conflicted row waits for the user's choice.
+        if (d.nameConflict) return t('error.nameConflict')
         return queuePosition ? t('status.waiting', { n: queuePosition }) : t('status.queued')
       case 'completed':
         return d.completedAt
           ? `${t('status.completed')} · ${formatBytes(d.totalBytes || d.doneBytes)} · ${formatTime(d.completedAt)}`
           : t('status.completed')
-      case 'failed':
-        return t(errorKey(d.errorCode))
+      case 'failed': {
+        // v1.6: failure + the suggested next step, right on the card.
+        const action = errorActionKey(d.errorCode)
+        return action ? `${t(errorKey(d.errorCode))} · ${t(action)}` : t(errorKey(d.errorCode))
+      }
       case 'cancelled':
         return t('status.cancelled')
       default:
@@ -225,7 +231,11 @@ export default function DownloadCard({
         </div>
         <div
           className={`mt-0.5 truncate text-[12px] tabular-nums ${
-            d.status === 'failed' ? 'text-[var(--danger)]' : 'text-[var(--muted)]'
+            d.status === 'failed'
+              ? 'text-[var(--danger)]'
+              : d.nameConflict
+                ? 'text-[var(--warning)]'
+                : 'text-[var(--muted)]'
           }`}
           title={meta}
         >

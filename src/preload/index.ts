@@ -11,9 +11,11 @@ import type {
   FileChecksumResult,
   ExtensionDownloadRequest,
   GrabberScanResult,
+  ImpersonateStatus,
   PlainFileInfo,
   PlaylistInfo,
   ProgressEvent,
+  RelinkResult,
   SchedulerCountdown,
   SchedulerStatus,
   Settings,
@@ -42,6 +44,8 @@ export interface DoviraAPI {
     torrent?: { name: string }
     error?: string
     errorDetail?: string
+    /** v1.6: set when the pasted URL was a wrapper/shortener. */
+    unwrappedFrom?: string
   }>
   addWithOptions(opts: AddOptions): Promise<{
     ok: boolean
@@ -94,6 +98,16 @@ export interface DoviraAPI {
   pairExtension(): Promise<{ ok: boolean; error?: string }>
   // Phase 7: per-download speed limit (KB/s, 0 = use the global limit).
   setDownloadSpeedLimit(id: string, kbps: number): Promise<boolean>
+  // v1.6 (Resilience): per-task connection tuner (0 = auto), name
+  // conflict resolution, relink, yt-dlp impersonation status.
+  setDownloadConnections(id: string, n: number): Promise<boolean>
+  resolveNameConflict(
+    id: string,
+    choice: 'overwrite' | 'rename' | 'skip',
+    applyToAll: boolean
+  ): Promise<{ ok: boolean; resolved: number; error?: string }>
+  relinkDownload(id: string, url: string, force?: boolean): Promise<RelinkResult>
+  impersonateStatus(): Promise<ImpersonateStatus>
   // Phase 7 (v1.0): Smart features.
   smartCategorize(input: {
     filename: string
@@ -115,6 +129,7 @@ export interface DoviraAPI {
     totalBytes: number | null
     remoteId?: string | null
     formatId?: string | null
+    kind?: 'video' | 'audio' | 'file' | null
   }): Promise<{
     duplicate: boolean
     kind?: 'url' | 'remote' | 'file'
@@ -228,6 +243,13 @@ const api: DoviraAPI = {
   // Phase 7
   setDownloadSpeedLimit: (id: string, kbps: number) =>
     ipcRenderer.invoke('dovira:downloads:setSpeedLimit', id, kbps),
+  setDownloadConnections: (id: string, n: number) =>
+    ipcRenderer.invoke('dovira:downloads:setConnections', id, n),
+  resolveNameConflict: (id: string, choice: 'overwrite' | 'rename' | 'skip', applyToAll: boolean) =>
+    ipcRenderer.invoke('dovira:downloads:resolveNameConflict', id, choice, applyToAll),
+  relinkDownload: (id: string, url: string, force?: boolean) =>
+    ipcRenderer.invoke('dovira:downloads:relink', id, url, force === true),
+  impersonateStatus: () => ipcRenderer.invoke('dovira:engines:impersonate'),
   // Phase 7 (v1.0): Smart features.
   smartCategorize: (input) => ipcRenderer.invoke('dovira:smart:categorize', input),
   smartSuggestName: (input) => ipcRenderer.invoke('dovira:smart:suggestName', input),

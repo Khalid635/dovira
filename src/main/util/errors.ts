@@ -23,7 +23,14 @@ export function mapEngineError(raw: string): FriendlyError {
   if (s.includes('has already been recorded in the archive')) {
     return { code: 'already-downloaded', raw }
   }
-  if (s.includes('aria2c.exe') && s.includes('not found')) {
+  // v1.6: a missing engine binary must win over the generic
+  // 'not found' below — "ffmpeg not found" is an engine problem, not
+  // a missing video.
+  if (
+    s.includes('enoent') ||
+    ((s.includes('aria2c') || s.includes('ffmpeg') || s.includes('yt-dlp')) &&
+      (s.includes('not found') || s.includes('no such file')))
+  ) {
     return { code: 'engine-missing', raw }
   }
   // yt-dlp finished downloading but Windows locked the file while it was
@@ -46,7 +53,18 @@ export function mapEngineError(raw: string): FriendlyError {
   // Fix 2(d): a 404 must win over login-required — a message carrying
   // both (e.g. '404 Not Found — Sign in to confirm your age') is a
   // missing video, not a login wall.
-  if (s.includes('404') || s.includes('not found')) {
+  // v1.6: the status needs context ("HTTP Error 404", "404 Not
+  // Found") — a bare '404' substring also matches video ids and byte
+  // counts. 'gone' (410) is its own code: the link existed and was
+  // removed on purpose, so relink is the useful next step.
+  if (/http error 410|410 gone|http\/\d(?:\.\d)? 410/.test(s)) {
+    return { code: 'gone', raw }
+  }
+  if (
+    /http error 404|404 not found|http\/\d(?:\.\d)? 404|resource was not found|file not found/.test(
+      s
+    )
+  ) {
     return { code: 'not-found', raw }
   }
   if (
@@ -79,7 +97,17 @@ export function mapEngineError(raw: string): FriendlyError {
     s.includes('connection') ||
     s.includes('timed out') ||
     s.includes('name resolution') ||
-    s.includes('remote host')
+    s.includes('remote host') ||
+    // v1.6: yt-dlp transport failures. "Unable to download webpage"
+    // used to fall through to 'unknown' (and, in the old yt-dlp
+    // mapper, to login-required via the "age" in "webpage").
+    s.includes('unable to download webpage') ||
+    s.includes('unable to download api page') ||
+    s.includes('unable to download json metadata') ||
+    s.includes('urlopen error') ||
+    s.includes('getaddrinfo') ||
+    s.includes('could not resolve') ||
+    s.includes('temporary failure in name resolution')
   ) {
     return { code: 'network', raw }
   }

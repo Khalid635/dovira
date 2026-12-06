@@ -69,6 +69,28 @@ export interface DownloadInfo {
   /** v1.5: SHA-256 of the completed file, once the user verifies it. */
   sha256: string | null
   sha256CheckedAt: number | null
+  /**
+   * v1.6: a file already sits at savePath and the user has not yet
+   * chosen overwrite / rename / skip. The row waits in 'queued' —
+   * the pump skips it — until the conflict dialog resolves it.
+   * Persisted (DB migration v7) so the choice survives a restart.
+   */
+  nameConflict: boolean
+  /** v1.6: size of the file already at savePath (conflict dialog). */
+  conflictExistingSize: number | null
+  /** v1.6: mtime of the file already at savePath (conflict dialog). */
+  conflictExistingAt: number | null
+  /**
+   * v1.6: true when another live (non-terminal) download owns
+   * savePath — overwrite is then refused, rename/skip only.
+   * Runtime-computed, not persisted.
+   */
+  conflictOwnedLive: boolean
+  /**
+   * v1.6: per-task connection tuner (aria2 split). 0 = auto (Smart
+   * Download / Settings value). Persisted (DB migration v7).
+   */
+  connectionsOverride: number
   /** Runtime only: aria2 hex piece bitfield (bit i = piece i downloaded). */
   pieceBitfield: string | null
   /** Runtime only: aria2 piece count / piece size / live connections. */
@@ -97,7 +119,7 @@ export interface Settings {
   accent: AccentId
   /** v0.7.0: one-time flag — flips a stored 'dark' theme to the new Mint light default once. */
   themeMigrated070: boolean
-  /** Default video quality cap: '2160' | '1080' | '720' | '480' | '360'. */
+  /** Default video quality cap: '2160' | '1440' | '1080' | '720' | '480' | '360'. */
   defaultVideoQuality: string
   videoContainer: 'mp4' | 'mkv'
   defaultAudioBitrate: '320' | '192' | '128'
@@ -172,6 +194,33 @@ export interface Settings {
   autoQuality: boolean
   /** Next-level: AI auto subtitles pick — best available subtitles (default OFF). */
   autoSubtitles: boolean
+  /**
+   * v1.6: race GitHub/HuggingFace downloads against mirror templates
+   * (fastest validated candidate wins, the rest become aria2
+   * fallbacks). With no templates configured this is original-only.
+   */
+  mirrorRaceEnabled: boolean
+  /**
+   * v1.6: user mirror URL templates with {url} / {urlEncoded}
+   * placeholders, e.g. "https://mirror.example/{url}". Empty by
+   * default — DOVIRA ships no built-in third-party proxy list.
+   */
+  mirrorTemplates: string[]
+  /**
+   * v1.6: yt-dlp browser TLS impersonation (--impersonate). Applies
+   * only when the bundled yt-dlp reports curl_cffi targets.
+   */
+  ytdlpImpersonate: boolean
+}
+
+/** v1.6: yt-dlp impersonation support, shown in Settings > Engines. */
+export interface ImpersonateStatus {
+  /** True when the bundled yt-dlp offers at least one curl_cffi target. */
+  supported: boolean
+  /** Detected target names (e.g. "Chrome-136"). */
+  targets: string[]
+  /** The --impersonate value in effect, null when off/unsupported. */
+  active: string | null
 }
 
 /** Phase 6: app auto-update state, shown in Settings > App updates. */
@@ -253,6 +302,27 @@ export interface StatusEvent {
   errorMessage?: string | null
   /** Issue #7: Smart Download network class at the time of this event. */
   networkClass?: NetworkClass
+  /** v1.6: name-conflict state rides along so the dialog opens live. */
+  nameConflict?: boolean
+  conflictExistingSize?: number | null
+  conflictExistingAt?: number | null
+  conflictOwnedLive?: boolean
+}
+
+/** v1.6: the user's answer to a name conflict. */
+export type NameConflictChoice = 'overwrite' | 'rename' | 'skip'
+
+/** v1.6: outcome of a relink attempt (see util/relink.ts). */
+export interface RelinkResult {
+  ok: boolean
+  /** 'relink-mismatch' | 'relink-unreachable' | 'invalid-url' | 'unsupported' | 'not-found' */
+  error?: string
+  verdict?: 'match' | 'unknown' | 'mismatch'
+  probedSize?: number | null
+  currentSize?: number | null
+  probedName?: string | null
+  /** True when the download resumed from its partial file. */
+  resumed?: boolean
 }
 
 export interface ToastEvent {
@@ -276,6 +346,8 @@ export interface AppInfo {
 export interface VideoFormat {
   id: string
   height: number | null
+  /** v1.6: pixel width — ultrawide rows label as 2560×1080, not "1080p". */
+  width: number | null
   ext: string
   filesize: number | null
   note: string | null
@@ -338,6 +410,8 @@ export interface PlaylistInfo {
 
 /** A plain-file link: no video/audio tabs, just name + size + save path. */
 export interface PlainFileInfo {
+  /** v1.6: the effective (unwrapped) URL the HEAD answered for. */
+  url: string
   filename: string
   size: number | null
   contentType: string | null
@@ -356,6 +430,12 @@ export interface FetchInfoResult {
   error?: string
   /** v0.6.1: raw failure detail (yt-dlp stderr excerpt) — shown in the dialog. */
   errorDetail?: string
+  /**
+   * v1.6: the pasted URL was a wrapper (redirect param, shortener,
+   * base64 scheme) — this is the original wrapper URL; the fetch ran
+   * against the unwrapped target. The dialog shows the real link.
+   */
+  unwrappedFrom?: string
 }
 
 export interface AddOptions {

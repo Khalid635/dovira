@@ -73,7 +73,12 @@ export const DEFAULT_SETTINGS: Settings = {
   extensionIntercept: false,
   // Next-level: AI auto quality pick (default ON) + auto subtitles (default OFF).
   autoQuality: true,
-  autoSubtitles: false
+  autoSubtitles: false,
+  // v1.6 (Resilience): mirror race on (no templates = original-only),
+  // yt-dlp impersonation off until the user opts in.
+  mirrorRaceEnabled: true,
+  mirrorTemplates: [],
+  ytdlpImpersonate: false
 }
 
 const COOKIE_BROWSERS = ['none', 'chrome', 'edge', 'firefox', 'brave'] as const
@@ -88,7 +93,9 @@ function isValidSchedulerTime(v: string): boolean {
 }
 
 function clampQuality(v: unknown): string {
-  return ['2160', '1080', '720', '480', '360'].includes(String(v)) ? String(v) : '1080'
+  // v1.6: 1440 joins the ladder — ultrawide/1440p tiers were
+  // unselectable before (the dialog only offered fixed heights).
+  return ['2160', '1440', '1080', '720', '480', '360'].includes(String(v)) ? String(v) : '1080'
 }
 
 function normalizeSettings(next: Settings): Settings {
@@ -198,7 +205,36 @@ function normalizeSettings(next: Settings): Settings {
   // Next-level: AI auto quality / subtitles.
   next.autoQuality = next.autoQuality !== false
   next.autoSubtitles = next.autoSubtitles === true
+  // v1.6 (Resilience): mirror race + impersonation. The race defaults
+  // ON (missing key = on, like autoQuality); templates are validated
+  // so a malformed entry can never reach the race.
+  next.mirrorRaceEnabled = next.mirrorRaceEnabled !== false
+  next.mirrorTemplates = normalizeMirrorTemplates(next.mirrorTemplates)
+  next.ytdlpImpersonate = next.ytdlpImpersonate === true
   return next
+}
+
+function normalizeMirrorTemplates(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const item of v) {
+    if (typeof item !== 'string') continue
+    const t = item.trim()
+    if (!t || t.length > 500) continue
+    if (!t.includes('{url}') && !t.includes('{urlEncoded}')) continue
+    const probe = t
+      .replaceAll('{urlEncoded}', encodeURIComponent('https://example.com/f.zip'))
+      .replaceAll('{url}', 'https://example.com/f.zip')
+    try {
+      const u = new URL(probe)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue
+    } catch {
+      continue
+    }
+    if (!out.includes(t)) out.push(t)
+    if (out.length >= 10) break
+  }
+  return out
 }
 
 const ORGANIZER_CATEGORIES = [

@@ -10,6 +10,8 @@ export type { YtDlpMediaItem } from '../util/mediaItems.ts'
 export interface YtDlpFormat {
   id: string
   height: number | null
+  /** v1.6: pixel width — drives honest ultrawide labels (2560×1080 ≠ "1080p"). */
+  width: number | null
   ext: string
   filesize: number | null
   note: string | null
@@ -146,13 +148,26 @@ export function mapYtDlpError(raw: string): string {
   // Fix 2(d): a 404 must win over login-required — a message carrying
   // both (e.g. '404 Not Found — Sign in to confirm your age') is a
   // missing video, not a login wall.
-  if (s.includes('404') || s.includes('not found')) return 'not-found'
+  // v1.6: the status needs context ("HTTP Error 404", "404 Not
+  // Found") — a bare '404'/'not found' substring also matches video
+  // ids and unrelated stderr lines. 410 gets its own code ('gone'):
+  // the link existed and was removed, so relink is the next step.
+  if (/http error 410|410 gone|http\/\d(?:\.\d)? 410/.test(s)) return 'gone'
+  if (/http error 404|404 not found|http\/\d(?:\.\d)? 404|resource was not found/.test(s)) {
+    return 'not-found'
+  }
+  // v1.6: age checks need the whole phrase. The old bare
+  // s.includes('age') matched "webpage", "message", "language" — so
+  // "Unable to download webpage" was reported as login-required.
   if (
     s.includes('sign in') ||
     s.includes('log in') ||
     s.includes('login required') ||
-    s.includes('age') ||
-    s.includes('confirm your age')
+    s.includes('confirm your age') ||
+    s.includes('age-restricted') ||
+    s.includes('age restricted') ||
+    s.includes('verify your age') ||
+    s.includes('age gate')
   ) {
     return 'login-required'
   }
@@ -164,8 +179,25 @@ export function mapYtDlpError(raw: string): string {
   if (s.includes('requested format is not available') || s.includes('format is not available')) {
     return 'unsupported'
   }
-  if (s.includes('403') || s.includes('forbidden')) return 'forbidden'
-  if (s.includes('timed out') || s.includes('etimedout')) return 'network'
+  if (/http error 403|403 forbidden|http\/\d(?:\.\d)? 403/.test(s) || s.includes('forbidden')) {
+    return 'forbidden'
+  }
+  // v1.6: page-fetch failures are network problems, not login walls
+  // (see the 'age' fix above — these used to land in login-required).
+  if (
+    s.includes('timed out') ||
+    s.includes('etimedout') ||
+    s.includes('unable to download webpage') ||
+    s.includes('unable to download api page') ||
+    s.includes('unable to download json metadata') ||
+    s.includes('connection') ||
+    s.includes('network') ||
+    s.includes('econnreset') ||
+    s.includes('enotfound') ||
+    s.includes('name resolution')
+  ) {
+    return 'network'
+  }
   return 'unknown'
 }
 
@@ -258,6 +290,25 @@ export function ytdlpPartFiles(savePath: string): string[] {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * v1.6: run fn with the first timeout; when it fails with a 'timeout'
+ * YtDlpError, run it once more with the second (longer) timeout. Any
+ * other failure surfaces immediately. Exported pure for tests.
+ */
+export async function retryOnTimeout<T>(
+  fn: (timeoutMs: number) => Promise<T>,
+  timeouts: [number, number],
+  onRetry?: (firstMs: number, secondMs: number) => void
+): Promise<T> {
+  try {
+    return await fn(timeouts[0])
+  } catch (err) {
+    if (!(err instanceof YtDlpError) || err.code !== 'timeout') throw err
+    onRetry?.(timeouts[0], timeouts[1])
+    return await fn(timeouts[1])
+  }
 }
 
 function runTool(
@@ -473,6 +524,40 @@ export interface YtDlpNetworkOptions {
   proxyUrl: string
   /** Phase 4: path to download-archive.txt, or null when the setting is off. */
   downloadArchive: string | null
+  /**
+   * v1.6: browser TLS impersonation target for --impersonate (e.g.
+   * 'chrome'), or null/omitted when the Settings toggle is off or the
+   * bundled yt-dlp has no curl_cffi targets. Read live per call, like
+   * cookies + proxy.
+   */
+  impersonate?: string | null
+}
+
+/**
+ * v1.6: parse `yt-dlp --list-impersonate-targets` output into target
+ * names ("Chrome-136", "Safari-18.4", ...). Pure — the table's first
+ * column is the client name; header/rule lines are skipped.
+ */
+export function parseImpersonateTargets(stdout: string): string[] {
+  const out: string[] = []
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = line.match(/^([A-Za-z][\w.]*-\d[\w.]*)\s+\S+\s+curl_cffi\s*$/)
+    if (m && !out.includes(m[1])) out.push(m[1])
+  }
+  return out
+}
+
+/**
+ * v1.6: pick the --impersonate value for a detected target list.
+ * Generic family names ('chrome') make yt-dlp choose its newest
+ * profile for that family, so prefer them over pinned versions.
+ */
+export function pickImpersonateTarget(targets: string[]): string | null {
+  if (targets.length === 0) return null
+  if (targets.some((t) => t.startsWith('Chrome-'))) return 'chrome'
+  if (targets.some((t) => t.startsWith('Edge-'))) return 'edge'
+  if (targets.some((t) => t.startsWith('Firefox-'))) return 'firefox'
+  return targets[0]
 }
 
 /**
@@ -585,10 +670,35 @@ export class YtDlpManager {
         args.push(...this.cookiesArgs(net.cookiesFile))
       }
       if (net.proxyUrl) args.push('--proxy', net.proxyUrl)
+      // v1.6: browser TLS impersonation (Settings toggle + detected
+      // curl_cffi support decide the target; see index.ts wiring).
+      if (net.impersonate) args.push('--impersonate', net.impersonate)
     }
     if (override?.userAgent) args.push('--user-agent', override.userAgent)
     if (override?.referer) args.push('--referer', override.referer)
     return args
+  }
+
+  private impersonateTargetsCache: Promise<string[]> | null = null
+
+  /**
+   * v1.6: the impersonate targets this yt-dlp binary actually offers
+   * (curl_cffi profiles). Empty = impersonation unavailable — the
+   * Settings toggle then explains itself instead of failing downloads.
+   * Detected once and cached; a detection failure reads as empty.
+   */
+  detectImpersonateTargets(): Promise<string[]> {
+    if (!this.impersonateTargetsCache) {
+      this.impersonateTargetsCache = (async (): Promise<string[]> => {
+        try {
+          const out = await this.runCapture(['--list-impersonate-targets'], 30_000)
+          return parseImpersonateTargets(out.stdout)
+        } catch {
+          return []
+        }
+      })()
+    }
+    return this.impersonateTargetsCache
   }
 
   private baseArgs(override?: NetOverride): string[] {
@@ -603,9 +713,29 @@ export class YtDlpManager {
     return args
   }
 
-  /** Fetch title/thumbnail/duration/formats for a URL (60s timeout). */
+  /**
+   * Fetch title/thumbnail/duration/formats for a URL.
+   * v1.6: a 60s timeout is retried ONCE with 120s before giving up —
+   * on a slow connection the first attempt often dies just short of
+   * finishing, and the dialog used to sit on a bare timeout error.
+   */
   async fetchInfo(url: string, override?: NetOverride): Promise<YtDlpInfo> {
-    return this.withSelfHeal('fetchInfo', () => this.fetchInfoOnce(url, override))
+    return this.withSelfHeal('fetchInfo', () =>
+      this.withTimeoutRetry('fetchInfo', (t) => this.fetchInfoOnce(url, override, t))
+    )
+  }
+
+  /** v1.6: run fn at 60s; on a timeout error only, run it once more at 120s. */
+  private async withTimeoutRetry<T>(
+    label: string,
+    fn: (timeoutMs: number) => Promise<T>
+  ): Promise<T> {
+    return retryOnTimeout(fn, [60_000, 120_000], (firstMs, secondMs) =>
+      logMain(
+        'warn',
+        `ytdlp ${label} timed out at ${firstMs / 1000}s — retrying once with ${secondMs / 1000}s`
+      )
+    )
   }
 
   /**
@@ -640,7 +770,11 @@ export class YtDlpManager {
     }
   }
 
-  private async fetchInfoOnce(url: string, override?: NetOverride): Promise<YtDlpInfo> {
+  private async fetchInfoOnce(
+    url: string,
+    override?: NetOverride,
+    timeoutMs = 60_000
+  ): Promise<YtDlpInfo> {
     let parsed: URL
     try {
       parsed = new URL(url.trim())
@@ -656,16 +790,16 @@ export class YtDlpManager {
     const startedAt = Date.now()
     const args = [...this.baseArgs(override), '--dump-single-json', '--', url.trim()]
     logMain('info', `ytdlp fetchInfo spawn: ${this.binaryPath} ${args.join(' ').slice(0, 600)}`)
-    const out = await this.runCapture(args, 60_000)
+    const out = await this.runCapture(args, timeoutMs)
     // A timeout gets its own code — before, runCapture folded it into
     // stderr "(timed out)" and mapYtDlpError turned it into 'network', so
     // the dialog could not tell a slow fetch from a broken connection.
     if (out.timedOut) {
       logMain(
         'error',
-        `ytdlp fetchInfo FAILED (timeout 60s, ${Date.now() - startedAt}ms): ${url.trim()}`
+        `ytdlp fetchInfo FAILED (timeout ${timeoutMs / 1000}s, ${Date.now() - startedAt}ms): ${url.trim()}`
       )
-      throw new YtDlpError('timeout', 'fetchInfo timed out after 60s')
+      throw new YtDlpError('timeout', `fetchInfo timed out after ${timeoutMs / 1000}s`)
     }
     let json: Record<string, unknown>
     try {
@@ -700,6 +834,7 @@ export class YtDlpManager {
       formats.push({
         id: String(f['format_id'] ?? ''),
         height,
+        width: typeof f['width'] === 'number' ? (f['width'] as number) : null,
         ext: typeof f['ext'] === 'string' ? (f['ext'] as string) : '',
         filesize,
         note: typeof f['format_note'] === 'string' ? (f['format_note'] as string) : null,
@@ -751,10 +886,12 @@ export class YtDlpManager {
    * quality is chosen once in the dialog and applied to every entry).
    */
   async fetchPlaylist(url: string): Promise<PlaylistInfo> {
-    return this.withSelfHeal('fetchPlaylist', () => this.fetchPlaylistOnce(url))
+    return this.withSelfHeal('fetchPlaylist', () =>
+      this.withTimeoutRetry('fetchPlaylist', (t) => this.fetchPlaylistOnce(url, t))
+    )
   }
 
-  private async fetchPlaylistOnce(url: string): Promise<PlaylistInfo> {
+  private async fetchPlaylistOnce(url: string, timeoutMs = 60_000): Promise<PlaylistInfo> {
     let parsed: URL
     try {
       parsed = new URL(url.trim())
@@ -768,10 +905,10 @@ export class YtDlpManager {
     if (this.denoPath) args.push('--js-runtimes', `deno:${this.denoPath}`)
     args.push('--', url.trim())
     logMain('info', `ytdlp fetchPlaylist spawn: ${this.binaryPath} ${args.join(' ').slice(0, 600)}`)
-    const out = await this.runCapture(args, 60_000)
+    const out = await this.runCapture(args, timeoutMs)
     if (out.timedOut) {
-      logMain('error', `ytdlp fetchPlaylist FAILED (timeout 60s): ${url.trim()}`)
-      throw new YtDlpError('timeout', 'fetchPlaylist timed out after 60s')
+      logMain('error', `ytdlp fetchPlaylist FAILED (timeout ${timeoutMs / 1000}s): ${url.trim()}`)
+      throw new YtDlpError('timeout', `fetchPlaylist timed out after ${timeoutMs / 1000}s`)
     }
     let json: Record<string, unknown>
     try {

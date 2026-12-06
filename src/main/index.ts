@@ -12,7 +12,7 @@ import type {
   StatusEvent
 } from './types.ts'
 import { Aria2Manager } from './engines/aria2.ts'
-import { YtDlpManager } from './engines/ytdlp.ts'
+import { YtDlpManager, pickImpersonateTarget } from './engines/ytdlp.ts'
 import { QueueManager } from './queue.ts'
 import { SchedulerManager } from './scheduler.ts'
 import { TrayManager } from './tray.ts'
@@ -458,6 +458,24 @@ app.whenReady().then(() => {
     return runEngineAutoUpdate()
   }
 
+  // v1.6: yt-dlp browser impersonation. Support is probed once
+  // (cached in the manager); the Settings toggle decides whether the
+  // picked target rides along on yt-dlp calls. Unsupported builds
+  // simply never get the flag — the Settings status line says so.
+  let impersonateTargets: string[] | null = null
+  const getImpersonateStatus = async (): Promise<{
+    supported: boolean
+    targets: string[]
+    active: string | null
+  }> => {
+    if (impersonateTargets === null) {
+      impersonateTargets = ytDlpBinary ? await ytdlp.detectImpersonateTargets() : []
+    }
+    const active = settings.get().ytdlpImpersonate
+      ? pickImpersonateTarget(impersonateTargets)
+      : null
+    return { supported: impersonateTargets.length > 0, targets: impersonateTargets, active }
+  }
   // Phase 3: yt-dlp reads cookies + proxy live from Settings on every call.
   const ytdlp = new YtDlpManager(
     ytDlpBinary as string,
@@ -471,11 +489,24 @@ app.whenReady().then(() => {
         proxyUrl: s.proxyUrl,
         // Phase 4: the download archive lives in userData; only when the
         // skip-downloaded setting is on.
-        downloadArchive: s.playlistSkipDownloaded ? join(userData, 'download-archive.txt') : null
+        downloadArchive: s.playlistSkipDownloaded ? join(userData, 'download-archive.txt') : null,
+        // v1.6: impersonation target when enabled + supported.
+        impersonate:
+          s.ytdlpImpersonate && impersonateTargets
+            ? pickImpersonateTarget(impersonateTargets)
+            : null
       }
     },
     healYtDlp,
     join(userData, 'ext-cookies')
+  )
+  // Probe impersonation support in the background so the first
+  // yt-dlp call already knows (a slow probe never blocks startup).
+  void getImpersonateStatus().then((st) =>
+    logMain(
+      'info',
+      `yt-dlp impersonation: supported=${st.supported} targets=${st.targets.length} active=${st.active ?? 'off'}`
+    )
   )
   queue = new QueueManager(db, settings, aria2, ytdlp)
   // Fix 2(a): resume rows left 'queued' by a previous session. The
@@ -622,7 +653,8 @@ app.whenReady().then(() => {
     updater,
     subscriptions,
     onSettingsChanged: (s) => applyRuntimeSettings(s),
-    getLastEngineAutoUpdate: () => lastEngineAutoUpdate
+    getLastEngineAutoUpdate: () => lastEngineAutoUpdate,
+    getImpersonateStatus
   })
 
   // Next-level: subscription polling — first check 60s after startup,

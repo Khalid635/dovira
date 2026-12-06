@@ -2,6 +2,27 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
+## [1.6.0] - Unreleased
+
+### Added
+
+- Resilience upgrade (v1.6): failures now explain themselves. aria2 error codes and yt-dlp/network failures map to plain categories (network, 403/404/410, disk full, permission, checksum mismatch, engine missing, ...) in Bangla and English, each with a suggested next step shown on the card and in the drawer; the raw engine message stays in the drawer details. Permanent failures (404, disk full, DRM, ...) no longer burn auto-retries.
+- Replace link (relink): a failed or stalled file download can be pointed at a fresh URL. DOVIRA probes the new link, checks it plausibly matches (size, name, range support), and resumes from the partial; a mismatch warns first and offers a restart instead.
+- Name-conflict dialog: when the target file already exists, DOVIRA asks - overwrite, rename (keep both), or skip - per download or applied to all waiting ones. No more silent "name (1)" renames. Overwrite is refused while another live download owns the path.
+- Per-download connection tuner in the drawer: set 1-32 aria2 connections for one task (or Auto), applied live and remembered per download.
+- GitHub / Hugging Face mirror race: for release and model-file links, DOVIRA probes the original and your configured mirror templates together and downloads from the fastest, keeping the rest as fallbacks. No third-party proxies are built in - with no mirrors configured, downloads use the original link only. Origin cookies/authorization headers are never sent to a mirror.
+- Wrapped-link unwrap: redirect wrappers (Google/Facebook/YouTube redirects, shorteners like t.co/bit.ly, thunder/flashget/qqdl links) are unwrapped to the real address before fetching, and the Add dialog shows the resolved target.
+- yt-dlp browser impersonation (Settings > Engines): when the bundled yt-dlp supports it (curl_cffi targets), yt-dlp can present as a real browser to bot-blocking sites. The Settings line reports support honestly.
+
+### Fixed
+
+- Duplicate detection is kind-aware: a downloaded video no longer blocks the same link's audio (or a different format) as "already downloaded".
+- A 404 from yt-dlp could be misreported as "needs a login" (the old matcher read "webpage" as an age gate). Error mapping now requires real HTTP context, and 410 Gone has its own message.
+- Quality rows are built from the video's actual format heights with real dimensions: 1440p tiers appear, and ultrawide (e.g. 2560x1080, 3440x1440) is labeled by its true size instead of a wrong "1080p".
+- Fetching video info retries once with a longer timeout instead of failing at 60s on slow networks.
+
+The resilience patterns were inspired by Ghost Downloader 3's behavior, reimplemented from scratch in DOVIRA's own code (clean-room; no Ghost code or assets used).
+
 ## [1.5.0] - Unreleased
 
 ### Added

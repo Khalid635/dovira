@@ -7,7 +7,18 @@ import { pickSubtitles } from '../util/autoPick'
 import { IconAlert, IconClose, IconFolder } from './icons'
 import { CATEGORY_LIST, folderForCategory, guessCategory } from '../util/categories'
 
-const HEIGHTS = [2160, 1080, 720, 480, 360]
+// Playlist/batch quality choices (no format list there). The single-video
+// rows below are built from the formats' ACTUAL heights instead (v1.6:
+// a fixed ladder hid 1440p tiers and mislabeled ultrawide 2560x1080).
+const HEIGHTS = [2160, 1440, 1080, 720, 480, 360]
+
+/** "1080p" for 16:9-ish, "3440×1440" when the aspect is not 16:9. */
+function qualityLabelFor(height: number, width: number | null): string {
+  if (width && height > 0 && Math.abs(width / height - 16 / 9) > 0.06) {
+    return `${width}×${height}`
+  }
+  return `${height}p`
+}
 const BITRATES = ['320', '192', '128']
 const SUB_LANGS = ['en', 'bn', 'es', 'fr', 'de', 'hi', 'ja']
 
@@ -97,6 +108,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
   const dialogLoading = useStore((s) => s.dialogLoading)
   const dialogInfo = useStore((s) => s.dialogInfo)
   const dialogPlainFile = useStore((s) => s.dialogPlainFile)
+  const dialogUnwrappedFrom = useStore((s) => s.dialogUnwrappedFrom)
   const dialogError = useStore((s) => s.dialogError)
   const dialogErrorDetail = useStore((s) => s.dialogErrorDetail)
   const settings = useStore((s) => s.settings)
@@ -231,7 +243,11 @@ export default function AddDownloadDialog(): React.JSX.Element {
     const audioOnly = dialogInfo.formats.filter((f) => f.height === null && !f.combined)
     const bestAudioSize =
       audioOnly.length > 0 ? Math.max(...audioOnly.map((f) => f.filesize ?? 0)) : null
-    return HEIGHTS.filter((h) => videoFormats.some((f) => (f.height ?? 0) >= h)).map((h) => {
+    // v1.6: rows come from the formats' actual heights (desc), each
+    // labeled by its real dimensions — a 3440×1440 tier is visible and
+    // a 2560×1080 ultrawide is no longer called "1080p".
+    const heights = [...new Set(videoFormats.map((f) => f.height as number))].sort((a, b) => b - a)
+    return heights.map((h) => {
       const atHeight = videoFormats.filter((f) => f.height === h)
       const combined = atHeight.find((f) => f.combined)
       const videoOnly = atHeight
@@ -241,7 +257,8 @@ export default function AddDownloadDialog(): React.JSX.Element {
       if (combined?.filesize) size = combined.filesize
       else if (videoOnly?.filesize && bestAudioSize) size = videoOnly.filesize + bestAudioSize
       else if (videoOnly?.filesize && bestAudioSize === null) size = videoOnly.filesize
-      return { height: h, size }
+      const width = Math.max(0, ...atHeight.map((f) => f.width ?? 0)) || null
+      return { height: h, width, size, label: qualityLabelFor(h, width) }
     })
   }, [dialogInfo])
 
@@ -424,17 +441,22 @@ export default function AddDownloadDialog(): React.JSX.Element {
             dialogInfo.videoId && dialogInfo.extractor
               ? `${dialogInfo.extractor}:${dialogInfo.videoId}`
               : null,
-          formatId: tab === 'video' ? `${height}p` : `mp3-${bitrate}`
+          formatId: tab === 'video' ? `${height}p` : `mp3-${bitrate}`,
+          // v1.6: kind-aware — a downloaded video must not block the
+          // same URL's audio (and vice versa).
+          kind: tab === 'video' ? 'video' : 'audio'
         })
       }
       if (dialogPlainFile) {
         return await window.dovira.smartCheckDuplicate({
-          url: dialogUrl || url,
+          // v1.6: the unwrapped target (the queue stores that URL).
+          url: dialogPlainFile.url,
           filename: dialogPlainFile.filename,
           saveDir: saveDir || settings?.downloadDir || '',
           totalBytes: dialogPlainFile.size ?? null,
           remoteId: null,
-          formatId: null
+          formatId: null,
+          kind: 'file'
         })
       }
       return null
@@ -553,7 +575,8 @@ export default function AddDownloadDialog(): React.JSX.Element {
             kind: 'video',
             formatId: `${height}p`,
             formatString: `bv*[height<=${height}]+ba/b[height<=${height}]`,
-            qualityLabel: `${height}p`,
+            // v1.6: the row's real label (e.g. 3440×1440), not just "1440p".
+            qualityLabel: rows.find((r) => r.height === height)?.label ?? `${height}p`,
             // v1.4.1: the format size the duplicate pre-check used — the
             // queue's safety net compares name+size with this SAME number.
             totalBytes: rows.find((r) => r.height === height)?.size ?? null,
@@ -1144,6 +1167,14 @@ export default function AddDownloadDialog(): React.JSX.Element {
           </div>
         )}
 
+        {dialogUnwrappedFrom && !dialogLoading && (
+          <div className="dialog-unwrapped" data-testid="dialog-unwrapped">
+            {t('dialog.unwrapped', {
+              url: dialogInfo?.url ?? dialogPlainFile?.url ?? dialogPlaylist?.url ?? ''
+            })}
+          </div>
+        )}
+
         {dialogInfo && !dialogLoading && (
           <div className="mt-4">
             <div className="flex gap-3">
@@ -1313,7 +1344,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
                       disabled={thumbnailOnly}
                       onChange={() => setHeightOverride(r.height)}
                     />
-                    <span className="font-medium">{r.height}p</span>
+                    <span className="font-medium">{r.label}</span>
                     <span className="text-[var(--muted)]">MP4</span>
                     {r.height === defaultHeight && (
                       <span className="badge badge-downloading">{t('card.recommended')}</span>

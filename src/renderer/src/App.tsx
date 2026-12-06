@@ -10,6 +10,7 @@ import StatusBar from './components/StatusBar'
 import SettingsPage from './components/SettingsPage'
 import SubscriptionsPage from './components/SubscriptionsPage'
 import AddDownloadDialog from './components/AddDownloadDialog'
+import NameConflictDialog from './components/NameConflictDialog'
 import SiteGrabberDialog from './components/SiteGrabberDialog'
 import SetupWizard from './components/SetupWizard'
 import StatsRow from './components/StatsRow'
@@ -516,6 +517,7 @@ function App(): React.JSX.Element {
 
       <DetailDrawer />
       <AddDownloadDialog />
+      <NameConflictDialog />
       <SiteGrabberDialog />
 
       {dropActive && (

@@ -11,6 +11,7 @@ import type {
   PlainFileInfo,
   PlaylistInfo,
   ProgressEvent,
+  RelinkResult,
   SchedulerCountdown,
   Settings,
   StatusEvent,
@@ -110,6 +111,8 @@ interface Store {
   dialogError: string | null
   /** Raw IPC error text — shown in the dialog in dev only, never the user-facing message. */
   dialogErrorDetail: string | null
+  /** v1.6: the pasted URL was a wrapper/shortener — the dialog shows the real target. */
+  dialogUnwrappedFrom: string | null
   openDialog: (url?: string) => void
   closeDialog: () => void
   /** Dialog-first extension flow: the URL the floating button just sent (null otherwise). */
@@ -125,6 +128,14 @@ interface Store {
   closeGrabber: () => void
   // Phase 7: per-download speed limit (KB/s, 0 = use the global limit).
   setDownloadSpeedLimit: (id: string, kbps: number) => Promise<boolean>
+  // v1.6 (Resilience): connection tuner, name-conflict resolution, relink.
+  setDownloadConnections: (id: string, n: number) => Promise<boolean>
+  resolveNameConflict: (
+    id: string,
+    choice: 'overwrite' | 'rename' | 'skip',
+    applyToAll: boolean
+  ) => Promise<{ ok: boolean; resolved: number; error?: string }>
+  relinkDownload: (id: string, url: string, force?: boolean) => Promise<RelinkResult>
   fetchInfo: (url: string, force?: boolean) => Promise<void>
   addWithOptions: (opts: AddOptions) => Promise<{
     ok: boolean
@@ -212,6 +223,7 @@ export const useStore = create<Store>()((set, get) => ({
   dialogTorrent: null,
   dialogError: null,
   dialogErrorDetail: null,
+  dialogUnwrappedFrom: null,
   extensionRequest: null,
   quickPasteBusy: false,
   engines: [],
@@ -363,7 +375,19 @@ export const useStore = create<Store>()((set, get) => ({
                 ...d,
                 status: ev.status,
                 errorCode: ev.errorCode ?? d.errorCode,
-                errorMessage: ev.errorMessage ?? d.errorMessage
+                errorMessage: ev.errorMessage ?? d.errorMessage,
+                // v1.6: conflict state rides the status event so the
+                // dialog opens the moment a row parks.
+                nameConflict: ev.nameConflict ?? d.nameConflict,
+                conflictExistingSize:
+                  ev.conflictExistingSize !== undefined
+                    ? ev.conflictExistingSize
+                    : d.conflictExistingSize,
+                conflictExistingAt:
+                  ev.conflictExistingAt !== undefined
+                    ? ev.conflictExistingAt
+                    : d.conflictExistingAt,
+                conflictOwnedLive: ev.conflictOwnedLive ?? d.conflictOwnedLive
               }
             : d
         ),
@@ -794,6 +818,37 @@ export const useStore = create<Store>()((set, get) => ({
     }
   },
 
+  // v1.6 (Resilience) actions.
+  setDownloadConnections: async (id, n) => {
+    try {
+      const ok = await window.dovira.setDownloadConnections(id, n)
+      if (ok) await get().refresh()
+      return ok
+    } catch {
+      return false
+    }
+  },
+
+  resolveNameConflict: async (id, choice, applyToAll) => {
+    try {
+      const res = await window.dovira.resolveNameConflict(id, choice, applyToAll)
+      await get().refresh()
+      return res
+    } catch {
+      return { ok: false, resolved: 0, error: 'bridge' }
+    }
+  },
+
+  relinkDownload: async (id, url, force) => {
+    try {
+      const res = await window.dovira.relinkDownload(id, url, force === true)
+      if (res.ok) await get().refresh()
+      return res
+    } catch {
+      return { ok: false, error: 'bridge' }
+    }
+  },
+
   fetchInfo: async (url, force) => {
     const value = url.trim()
     if (!value) return
@@ -804,7 +859,8 @@ export const useStore = create<Store>()((set, get) => ({
       dialogPlaylist: null,
       dialogTorrent: null,
       dialogError: null,
-      dialogErrorDetail: null
+      dialogErrorDetail: null,
+      dialogUnwrappedFrom: null
     })
     // A dead bridge is NOT a download failure — say so, with its own code.
     if (typeof window.dovira === 'undefined') {
@@ -814,14 +870,29 @@ export const useStore = create<Store>()((set, get) => ({
     }
     try {
       const res = await window.dovira.fetchInfo(value, force ? { force: true } : undefined)
+      // v1.6: remember when the pasted URL was a wrapper/shortener so
+      // the dialog can show the real target it resolved to.
+      const unwrappedFrom = res.unwrappedFrom ?? null
       if (res.ok && res.playlist) {
-        set({ dialogPlaylist: res.playlist, dialogLoading: false })
+        set({
+          dialogPlaylist: res.playlist,
+          dialogLoading: false,
+          dialogUnwrappedFrom: unwrappedFrom
+        })
       } else if (res.ok && res.torrent) {
-        set({ dialogTorrent: res.torrent, dialogLoading: false })
+        set({
+          dialogTorrent: res.torrent,
+          dialogLoading: false,
+          dialogUnwrappedFrom: unwrappedFrom
+        })
       } else if (res.ok && res.info) {
-        set({ dialogInfo: res.info, dialogLoading: false })
+        set({ dialogInfo: res.info, dialogLoading: false, dialogUnwrappedFrom: unwrappedFrom })
       } else if (res.ok && res.plainFile) {
-        set({ dialogPlainFile: res.plainFile, dialogLoading: false })
+        set({
+          dialogPlainFile: res.plainFile,
+          dialogLoading: false,
+          dialogUnwrappedFrom: unwrappedFrom
+        })
       } else {
         set({
           dialogError: res.error ?? 'unknown',

@@ -62,6 +62,21 @@ export function errorKey(code: string | null): string {
       return 'error.resumeMismatch'
     case 'rename-locked':
       return 'error.renameLocked'
+    // v1.6 taxonomy codes.
+    case 'gone':
+      return 'error.gone'
+    case 'permission':
+      return 'error.permission'
+    case 'checksum-mismatch':
+      return 'error.checksumMismatch'
+    case 'http-permanent':
+      return 'error.httpPermanent'
+    case 'name-conflict':
+      return 'error.nameConflict'
+    case 'timeout':
+      return 'error.timeout'
+    case 'already-downloaded':
+      return 'error.alreadyDownloaded'
     default:
       return 'error.unknown'
   }

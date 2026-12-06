@@ -32,6 +32,7 @@ import type {
   EngineAutoUpdateStatus,
   ExtensionApiStatus,
   GrabberScanResult,
+  ImpersonateStatus,
   Settings
 } from './types.ts'
 import { logMain } from './logger.ts'
@@ -70,6 +71,8 @@ export interface IpcDeps {
   onSettingsChanged: (s: Settings) => void
   /** Last engine auto-update attempt this session (startup check or self-heal) — shown in Diagnostics. */
   getLastEngineAutoUpdate: () => EngineAutoUpdateStatus | null
+  /** v1.6: yt-dlp impersonation support + active target (Settings > Engines). */
+  getImpersonateStatus: () => Promise<ImpersonateStatus>
 }
 
 /**
@@ -317,6 +320,7 @@ export function registerIpc(deps: IpcDeps): void {
       totalBytes?: unknown
       remoteId?: unknown
       formatId?: unknown
+      kind?: unknown
     }
     return queue.checkDuplicate({
       url: typeof i.url === 'string' ? i.url : '',
@@ -324,7 +328,9 @@ export function registerIpc(deps: IpcDeps): void {
       saveDir: typeof i.saveDir === 'string' ? i.saveDir : settings.get().downloadDir,
       totalBytes: typeof i.totalBytes === 'number' ? i.totalBytes : null,
       remoteId: typeof i.remoteId === 'string' ? i.remoteId : null,
-      formatId: typeof i.formatId === 'string' ? i.formatId : null
+      formatId: typeof i.formatId === 'string' ? i.formatId : null,
+      // v1.6: kind-aware duplicate check.
+      kind: i.kind === 'video' || i.kind === 'audio' || i.kind === 'file' ? i.kind : null
     })
   })
   ipcMain.handle('dovira:smart:testLocalModel', () => queue.testLocalModel())
@@ -437,6 +443,24 @@ export function registerIpc(deps: IpcDeps): void {
       ? queue.setDownloadSpeedLimit(id, kbps)
       : false
   )
+  // v1.6 (Resilience): per-task connection tuner, name-conflict
+  // resolution, relink, and yt-dlp impersonation status.
+  ipcMain.handle('dovira:downloads:setConnections', (_e, id: unknown, n: unknown) =>
+    typeof id === 'string' && typeof n === 'number' ? queue.setDownloadConnections(id, n) : false
+  )
+  ipcMain.handle(
+    'dovira:downloads:resolveNameConflict',
+    (_e, id: unknown, choice: unknown, applyToAll: unknown) =>
+      typeof id === 'string' && (choice === 'overwrite' || choice === 'rename' || choice === 'skip')
+        ? queue.resolveNameConflict(id, choice, applyToAll === true)
+        : { ok: false, resolved: 0, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:downloads:relink', (_e, id: unknown, url: unknown, force: unknown) =>
+    typeof id === 'string' && typeof url === 'string'
+      ? queue.relink(id, url, { force: force === true })
+      : { ok: false, error: 'invalid-url' }
+  )
+  ipcMain.handle('dovira:engines:impersonate', async () => deps.getImpersonateStatus())
   // Phase 7: site grabber — scan a page for downloadable links, then queue
   // the selected ones as normal plain-file downloads.
   ipcMain.handle('dovira:grabber:scan', (_e, url: unknown): Promise<GrabberScanResult> =>

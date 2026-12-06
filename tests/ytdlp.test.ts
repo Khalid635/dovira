@@ -158,6 +158,86 @@ describe('ytdlp pure helpers', () => {
     assert.equal(mapYtDlpError('some weird failure'), 'unknown')
   })
 
+  it('mapYtDlpError v1.6: 404 is not login-required; webpage failures are network', async () => {
+    const { mapYtDlpError } = await import('../src/main/engines/ytdlp.ts')
+    // The carried bug: "webpage"/"message" contain "age" and the old
+    // matcher read that as an age gate -> login-required.
+    assert.equal(
+      mapYtDlpError(
+        'ERROR: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>'
+      ),
+      'network'
+    )
+    assert.equal(
+      mapYtDlpError('ERROR: [youtube] abc: Unable to download API page: HTTP Error 404: Not Found'),
+      'not-found'
+    )
+    assert.equal(mapYtDlpError('ERROR: HTTP Error 410: Gone'), 'gone')
+    assert.equal(mapYtDlpError('This video is age-restricted'), 'login-required')
+    // A bare "404" inside an id is not an HTTP status.
+    assert.equal(mapYtDlpError('ERROR: [generic] video404xyz: some failure'), 'unknown')
+    assert.equal(mapYtDlpError('ERROR: Unable to download JSON metadata: timed out'), 'network')
+  })
+
+  it('retryOnTimeout: retries once with the longer budget, only on timeout', async () => {
+    const { retryOnTimeout, YtDlpError } = await import('../src/main/engines/ytdlp.ts')
+    const budgets: number[] = []
+    let calls = 0
+    const out = await retryOnTimeout(
+      async (ms: number) => {
+        budgets.push(ms)
+        calls++
+        if (calls === 1) throw new YtDlpError('timeout', 'yt-dlp timed out after 60s')
+        return 'ok'
+      },
+      [60_000, 120_000]
+    )
+    assert.equal(out, 'ok')
+    assert.deepEqual(budgets, [60_000, 120_000])
+    // Non-timeout errors propagate immediately (no retry).
+    let calls2 = 0
+    await assert.rejects(
+      retryOnTimeout(async () => {
+        calls2++
+        throw new YtDlpError('not-found', 'HTTP Error 404')
+      }, [60_000, 120_000]),
+      /404/
+    )
+    assert.equal(calls2, 1)
+  })
+
+  it('parseImpersonateTargets + pickImpersonateTarget (v1.6)', async () => {
+    const { parseImpersonateTargets, pickImpersonateTarget } =
+      await import('../src/main/engines/ytdlp.ts')
+    const out = [
+      '[info] Available impersonation targets:',
+      'Client       OS          Source',
+      '----------------------------------',
+      'Chrome-133   Macos-15    curl_cffi',
+      'Chrome-136   Windows-10  curl_cffi',
+      'Safari-18.0  Macos-15    curl_cffi',
+      'Edge-99      Windows-10  curl_cffi',
+      'Firefox-135  Windows-10  curl_cffi',
+      'Tor-14.5     Linux       curl_cffi',
+      ''
+    ].join('\n')
+    const targets = parseImpersonateTargets(out)
+    assert.deepEqual(targets, [
+      'Chrome-133',
+      'Chrome-136',
+      'Safari-18.0',
+      'Edge-99',
+      'Firefox-135',
+      'Tor-14.5'
+    ])
+    // yt-dlp accepts the generic client names; Chrome wins, then Edge.
+    assert.equal(pickImpersonateTarget(targets), 'chrome')
+    assert.equal(pickImpersonateTarget(['Firefox-135', 'Edge-99']), 'edge')
+    assert.equal(pickImpersonateTarget(['Safari-18.0']), 'Safari-18.0')
+    assert.equal(pickImpersonateTarget([]), null)
+    assert.deepEqual(parseImpersonateTargets('no targets here'), [])
+  })
+
   it('rewriteLimitRate strips the two-token --limit-rate, leaves --limit-rate=X, and (re)adds it before -o', async () => {
     const { rewriteLimitRate } = await import('../src/main/engines/ytdlp.ts')
     assert.deepEqual(rewriteLimitRate(['-x', '--limit-rate', '100K'], 0), ['-x'])
@@ -343,6 +423,8 @@ describe('ytdlp fetchInfo / fetchPlaylist (spawn mocked)', () => {
         format_id: '399',
         ext: 'mp4',
         height: 1080,
+        // v1.6: width rides along (ultrawide 3440x1440 tiers need it).
+        width: 2560,
         filesize: 1000,
         vcodec: 'avc1',
         acodec: 'none'
@@ -394,6 +476,8 @@ describe('ytdlp fetchInfo / fetchPlaylist (spawn mocked)', () => {
     assert.deepEqual(info.formats[0], {
       id: '399',
       height: 1080,
+      // v1.6: width captured alongside height (ultrawide labels).
+      width: 2560,
       ext: 'mp4',
       filesize: 1000,
       note: null,
@@ -402,6 +486,7 @@ describe('ytdlp fetchInfo / fetchPlaylist (spawn mocked)', () => {
     assert.deepEqual(info.formats[1], {
       id: '140',
       height: null,
+      width: null,
       ext: 'm4a',
       filesize: 200,
       note: null,

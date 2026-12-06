@@ -1236,6 +1236,56 @@ select.input {
   overflow-wrap: anywhere;
 }
 
+/* v1.6 (Resilience): error action hint, relink form, conflict banner,
+   connection tuner, unwrapped-link notice. */
+.drawer-error-action {
+  color: var(--text);
+  margin-top: 4px;
+}
+
+.drawer-error-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.drawer-conflict {
+  margin-top: 10px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
+  font-size: 12.5px;
+  padding: 10px;
+}
+
+.drawer-relink {
+  margin-top: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  padding: 10px;
+}
+
+.drawer-tuner {
+  margin-top: 12px;
+}
+
+.drawer-tuner input[type='range'] {
+  accent-color: var(--accent);
+}
+
+.dialog-unwrapped {
+  margin-top: 12px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+}
+
 .drawer-category {
   display: flex;
   flex-wrap: wrap;

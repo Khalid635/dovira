@@ -42,7 +42,17 @@ import {
   filenameFromUrl
 } from './util/filename.ts'
 import { applyPostDownloadSecurity, findMpCmdRun } from './security.ts'
+import { classifyDownloadError } from './util/errorTaxonomy.ts'
 import { mapEngineError } from './util/errors.ts'
+import { unwrapUrl } from './util/unwrap.ts'
+import { assessRelink, probeRelinkTarget } from './util/relink.ts'
+import {
+  buildMirrorCandidates,
+  isMirrorEligible,
+  makeMirrorProbe,
+  raceMirrors,
+  stripAuthHeaders
+} from './smart/mirrors.ts'
 import { diskFreeBytes } from './util/paths.ts'
 import { logMain } from './logger.ts'
 import type {
@@ -52,8 +62,10 @@ import type {
   DownloadKind,
   FetchInfoResult,
   FileChecksumResult,
+  NameConflictChoice,
   PlainFileInfo,
   ProgressEvent,
+  RelinkResult,
   StatusEvent,
   ToastEvent
 } from './types.ts'
@@ -198,6 +210,24 @@ function freshEngineDetail(): Pick<
   }
 }
 
+/** v1.6: resilience defaults for a fresh DownloadInfo row. */
+function freshResilience(): Pick<
+  DownloadInfo,
+  | 'nameConflict'
+  | 'conflictExistingSize'
+  | 'conflictExistingAt'
+  | 'conflictOwnedLive'
+  | 'connectionsOverride'
+> {
+  return {
+    nameConflict: false,
+    conflictExistingSize: null,
+    conflictExistingAt: null,
+    conflictOwnedLive: false,
+    connectionsOverride: 0
+  }
+}
+
 interface YtDlpState {
   partExists?: boolean
   ytdlExists?: boolean
@@ -310,6 +340,9 @@ export class QueueManager extends EventEmitter {
       }
       this.downloads.set(d.id, d)
     }
+    // v1.6: conflicted rows survive restarts — refresh their dialog
+    // facts (the file at savePath may have changed while we were away).
+    for (const d of this.downloads.values()) this.refreshConflictInfo(d)
     if (this.aria2) {
       this.aria2.onUnexpectedExit = () => void this.handleAria2Death()
     }
@@ -393,6 +426,234 @@ export class QueueManager extends EventEmitter {
     }
     this.emitStatus(id)
     return true
+  }
+
+  /**
+   * v1.6: per-task connection tuner. n = aria2 split for this
+   * download (1–32; max-connection-per-server follows, capped at
+   * aria2's 16). 0 = auto (Smart Download class / Settings value).
+   * Persisted; an active aria2 download picks it up live via
+   * changeOption — aria2 opens the extra connections as new pieces
+   * are needed, so the gain ramps rather than jumping.
+   */
+  async setDownloadConnections(id: string, n: number): Promise<boolean> {
+    const d = this.downloads.get(id)
+    if (!d) return false
+    const value = Number.isFinite(n) ? Math.max(0, Math.min(32, Math.floor(n))) : 0
+    d.connectionsOverride = value
+    this.db.updateDownload(id, { connectionsOverride: value })
+    const entry = this.active.get(id)
+    if (entry?.gid && this.aria2?.isReady()) {
+      const s = this.settings.get()
+      const effective =
+        value > 0 ? value : s.smartDownload ? this.adaptive.connections() : s.connectionsPerDownload
+      try {
+        await this.aria2.changeOption(entry.gid, {
+          'max-connection-per-server': String(Math.min(16, effective)),
+          split: String(effective)
+        })
+      } catch {
+        // Stale gid — the value still applies on the next start.
+      }
+    }
+    this.emitStatus(id)
+    return true
+  }
+
+  /**
+   * v1.6: resolve a name conflict — the user's overwrite / rename /
+   * skip choice from the conflict dialog. applyToAll applies the
+   * same choice to every other conflicted row (overwrite falls back
+   * to rename for rows whose path a live download owns).
+   * Returns how many rows were resolved.
+   */
+  async resolveNameConflict(
+    id: string,
+    choice: NameConflictChoice,
+    applyToAll = false
+  ): Promise<{ ok: boolean; resolved: number; error?: string }> {
+    const targets = applyToAll
+      ? [...this.downloads.values()].filter((d) => d.nameConflict)
+      : [this.downloads.get(id)].filter((d): d is DownloadInfo => !!d && d.nameConflict)
+    if (targets.length === 0) return { ok: false, resolved: 0, error: 'not-found' }
+    let resolved = 0
+    for (const d of targets) {
+      const ok = await this.applyConflictChoice(d, choice, applyToAll)
+      if (ok) resolved++
+    }
+    void this.pump()
+    return { ok: resolved > 0, resolved }
+  }
+
+  private async applyConflictChoice(
+    d: DownloadInfo,
+    choice: NameConflictChoice,
+    fromApplyAll: boolean
+  ): Promise<boolean> {
+    this.refreshConflictInfo(d)
+    if (choice === 'skip') {
+      // Remove the new row only — the existing file is untouched.
+      await this.remove(d.id, false)
+      return true
+    }
+    if (choice === 'overwrite') {
+      if (d.conflictOwnedLive) {
+        // A live download owns this path. A direct choice is refused;
+        // apply-to-all falls back to rename so the batch still moves.
+        if (!fromApplyAll) return false
+        return this.applyConflictChoice(d, 'rename', fromApplyAll)
+      }
+      // Delete the existing file + engine leftovers, then start clean.
+      this.deletePartialFiles(d)
+      try {
+        if (existsSync(d.savePath)) unlinkSync(d.savePath)
+      } catch {
+        return false
+      }
+      d.nameConflict = false
+      d.conflictExistingSize = null
+      d.conflictExistingAt = null
+      d.conflictOwnedLive = false
+      d.doneBytes = 0
+      d.sha256 = null
+      d.sha256CheckedAt = null
+      this.db.updateDownload(d.id, {
+        nameConflict: false,
+        doneBytes: 0,
+        sha256: null,
+        sha256CheckedAt: null
+      })
+      this.emitStatus(d.id)
+      return true
+    }
+    // rename: first free "name (1)" path, queue- and disk-aware.
+    const dir = dirname(d.savePath)
+    const next = this.resolveUniqueSavePath(dir, d.filename)
+    d.savePath = next
+    d.filename = basename(next)
+    d.nameConflict = false
+    d.conflictExistingSize = null
+    d.conflictExistingAt = null
+    d.conflictOwnedLive = false
+    this.db.updateDownload(d.id, {
+      nameConflict: false,
+      savePath: d.savePath,
+      filename: d.filename
+    })
+    this.emitStatus(d.id)
+    return true
+  }
+
+  /**
+   * v1.6: relink — point a failed/paused plain-file download at a
+   * fresh URL and resume from its partial. The new link is probed
+   * first: an exact size match resumes silently; a mismatch returns
+   * 'relink-mismatch' and only proceeds when the user confirms a
+   * restart (force), which deletes the partial. aria2 resumes via
+   * the existing .aria2 control file next to the partial (the same
+   * mechanism pause/resume already relies on).
+   */
+  async relink(id: string, newUrl: string, opts?: { force?: boolean }): Promise<RelinkResult> {
+    const d = this.downloads.get(id)
+    if (!d) return { ok: false, error: 'not-found' }
+    if (d.engine !== 'aria2' || isTorrentUrl(d.url) || this.aria2 === null) {
+      return { ok: false, error: 'unsupported' }
+    }
+    if (!['failed', 'paused', 'downloading', 'queued'].includes(d.status)) {
+      return { ok: false, error: 'unsupported' }
+    }
+    const uw = await unwrapUrl(newUrl.trim(), (u, init) => fetch(u, init))
+    const target = uw.url
+    let parsed: URL
+    try {
+      parsed = new URL(target)
+    } catch {
+      return { ok: false, error: 'invalid-url' }
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'invalid-url' }
+    }
+    const probe = await probeRelinkTarget(target, (u, init) => fetch(u, init))
+    if (!probe.ok) {
+      return {
+        ok: false,
+        error: 'relink-unreachable',
+        probedSize: probe.size,
+        currentSize: d.totalBytes > 0 ? d.totalBytes : null,
+        probedName: probe.filename
+      }
+    }
+    const assessment = assessRelink({
+      probedSize: probe.size,
+      probedName: probe.filename,
+      acceptRanges: probe.acceptRanges,
+      currentSize: d.totalBytes > 0 ? d.totalBytes : null,
+      currentName: d.filename,
+      doneBytes: d.doneBytes
+    })
+    if (assessment.verdict === 'mismatch' && !opts?.force) {
+      return {
+        ok: false,
+        error: 'relink-mismatch',
+        verdict: assessment.verdict,
+        probedSize: assessment.probedSize,
+        currentSize: assessment.currentSize,
+        probedName: probe.filename
+      }
+    }
+    // Stop the current engine job cleanly; the partial + control file
+    // stay on disk for the resume.
+    const entry = this.active.get(id)
+    if (entry?.gid && this.aria2.isReady()) {
+      try {
+        await this.aria2.remove(entry.gid)
+      } catch {
+        // Stale gid — local state still wins.
+      }
+    }
+    this.active.delete(id)
+    const restart = assessment.verdict === 'mismatch' && opts?.force === true
+    if (restart) {
+      this.deletePartialFiles(d)
+      d.doneBytes = 0
+      d.pieceBitfield = null
+      d.numPieces = 0
+    }
+    const resumed = !restart && d.doneBytes > 0 && existsSync(d.savePath)
+    d.url = probe.finalUrl || target
+    d.site = parsed.hostname
+    if (probe.size !== null && probe.size > 0) d.totalBytes = probe.size
+    d.status = 'queued'
+    d.errorCode = null
+    d.errorMessage = null
+    d.speedBps = 0
+    d.etaSeconds = null
+    this.retryCount.set(id, 0)
+    d.retryCount = 0
+    this.db.updateDownload(id, {
+      url: d.url,
+      site: d.site,
+      status: 'queued',
+      totalBytes: d.totalBytes,
+      doneBytes: d.doneBytes,
+      errorCode: null,
+      errorMessage: null
+    })
+    logMain(
+      'info',
+      `relink ${d.filename}: verdict=${assessment.verdict} resumed=${resumed} restart=${restart} -> ${d.url}`
+    )
+    this.emitStatus(id)
+    this.emitToast({ key: 'toast.relinked', params: { filename: d.filename } })
+    void this.pump()
+    return {
+      ok: true,
+      verdict: assessment.verdict,
+      probedSize: assessment.probedSize,
+      currentSize: assessment.currentSize,
+      probedName: probe.filename,
+      resumed
+    }
   }
 
   /**
@@ -595,6 +856,77 @@ export class QueueManager extends EventEmitter {
   }
 
   /**
+   * v1.6: is `savePath` already occupied — by a file on disk or by
+   * another download row? Returns the conflict facts the dialog
+   * shows, or null when the path is free. `ownedLive` marks paths a
+   * live download owns: overwriting those would corrupt the owner,
+   * so the dialog disables overwrite for them.
+   */
+  private conflictFor(
+    savePath: string,
+    selfId?: string
+  ): { size: number | null; at: number | null; ownedLive: boolean } | null {
+    const lower = savePath.toLowerCase()
+    let owner: DownloadInfo | undefined
+    for (const d of this.downloads.values()) {
+      if (d.id !== selfId && d.savePath.toLowerCase() === lower) {
+        owner = d
+        break
+      }
+    }
+    let size: number | null = null
+    let at: number | null = null
+    let onDisk = false
+    try {
+      if (existsSync(savePath)) {
+        const st = statSync(savePath)
+        onDisk = st.isFile()
+        if (onDisk) {
+          size = st.size
+          at = Math.round(st.mtimeMs)
+        }
+      }
+    } catch {
+      // Unreadable path — treat as free; aria2 will surface real errors.
+    }
+    if (!onDisk && !owner) return null
+    if (size === null && owner) {
+      size = owner.totalBytes > 0 ? owner.totalBytes : null
+      at = owner.completedAt ?? owner.createdAt
+    }
+    const ownedLive =
+      owner !== undefined &&
+      ['queued', 'fetching_info', 'downloading', 'paused', 'processing'].includes(owner.status)
+    return { size, at, ownedLive }
+  }
+
+  /** v1.6: recompute a conflicted row's dialog facts from live state. */
+  private refreshConflictInfo(d: DownloadInfo): void {
+    if (!d.nameConflict) return
+    const c = this.conflictFor(d.savePath, d.id)
+    d.conflictExistingSize = c?.size ?? null
+    d.conflictExistingAt = c?.at ?? null
+    d.conflictOwnedLive = c?.ownedLive ?? false
+  }
+
+  /**
+   * v1.6: the save path a new download WANTS, plus its conflict
+   * state. Unlike resolveUniqueSavePath this never silently renames:
+   * a taken path creates the row in the conflict queue and the user
+   * chooses overwrite / rename / skip in the dialog.
+   */
+  private resolveSavePathWithConflict(
+    dir: string,
+    filename: string
+  ): {
+    savePath: string
+    conflict: { size: number | null; at: number | null; ownedLive: boolean } | null
+  } {
+    const savePath = resolveDownloadPath(dir, filename)
+    return { savePath, conflict: this.conflictFor(savePath) }
+  }
+
+  /**
    * Route a pasted link: plain-file extension → aria2 info (HEAD);
    * video site or anything else → yt-dlp info; on yt-dlp failure, a HEAD
    * request decides whether it is a plain file after all (§2).
@@ -613,9 +945,16 @@ export class QueueManager extends EventEmitter {
     if (trimmed.startsWith('magnet:')) {
       return { ok: true, torrent: { name: magnetName(trimmed) } }
     }
+    // v1.6: unwrap redirect wrappers / shorteners / base64 schemes so
+    // every engine sees the real target. The dialog shows the
+    // unwrapped link via unwrappedFrom.
+    const uw = await unwrapUrl(trimmed, (u, init) => fetch(u, init))
+    const effective = uw.url
+    const withUw = (r: FetchInfoResult): FetchInfoResult =>
+      uw.unwrapped ? { ...r, unwrappedFrom: trimmed } : r
     let parsed: URL
     try {
-      parsed = new URL(trimmed)
+      parsed = new URL(effective)
     } catch {
       return { ok: false, error: 'invalid-url' }
     }
@@ -623,8 +962,8 @@ export class QueueManager extends EventEmitter {
       return { ok: false, error: 'unsupported-url' }
     }
     // Phase 4: a .torrent file URL is a torrent, not a video.
-    if (isTorrentUrl(trimmed)) {
-      return { ok: true, torrent: { name: filenameFromUrl(trimmed) } }
+    if (isTorrentUrl(effective)) {
+      return withUw({ ok: true, torrent: { name: filenameFromUrl(effective) } })
     }
     // Issue #1: reuse a fresh cached result for the same URL + net
     // override; `force` (the dialog's Retry button, issue #8) bypasses
@@ -634,7 +973,7 @@ export class QueueManager extends EventEmitter {
     // path: the Local API writes a fresh random-named temp file per
     // extension send, so keying on the path made the cache never hit
     // for extension sends (two ~10 s fetches 17 s apart, 2026-11-24).
-    const cacheKey = FetchInfoCache.key(trimmed, {
+    const cacheKey = FetchInfoCache.key(effective, {
       cookiesHash: cookiesFileHash(netOverride?.cookiesFile),
       userAgent: netOverride?.userAgent ?? null,
       referer: netOverride?.referer ?? null
@@ -650,10 +989,10 @@ export class QueueManager extends EventEmitter {
     // Phase 4: playlist/channel — flat fetch first; on failure fall back
     // to the single-video fetch below (a channel URL that isn't a playlist
     // still resolves — or errors honestly — as one video).
-    if (looksLikePlaylist(trimmed) && this.ytdlp) {
+    if (looksLikePlaylist(effective) && this.ytdlp) {
       try {
-        const playlist = await this.ytdlp.fetchPlaylist(trimmed)
-        if (playlist.entries.length > 0) return cacheOk({ ok: true, playlist })
+        const playlist = await this.ytdlp.fetchPlaylist(effective)
+        if (playlist.entries.length > 0) return cacheOk(withUw({ ok: true, playlist }))
         // Empty playlist — fall through to the single-video fetch.
       } catch (err) {
         // Fall through to the single-video fetch below — but log it: a
@@ -666,19 +1005,26 @@ export class QueueManager extends EventEmitter {
     }
     const ext = parsed.pathname.split('.').pop()?.toLowerCase() ?? ''
     if (FILE_EXTS.has(ext)) {
-      const pf = await this.headPlainFile(url.trim())
-      if (pf) return cacheOk({ ok: true, plainFile: pf })
+      const pf = await this.headPlainFile(effective)
+      if (pf) return cacheOk(withUw({ ok: true, plainFile: pf }))
       // HEAD failed (some servers refuse it) — still a plain file by
       // extension; the dialog shows it with unknown size.
-      return cacheOk({
-        ok: true,
-        plainFile: { filename: filenameFromUrl(url.trim()), size: null, contentType: null }
-      })
+      return cacheOk(
+        withUw({
+          ok: true,
+          plainFile: {
+            url: effective,
+            filename: filenameFromUrl(effective),
+            size: null,
+            contentType: null
+          }
+        })
+      )
     }
     if (this.ytdlp) {
       try {
-        const info = await this.ytdlp.fetchInfo(url.trim(), netOverride)
-        return cacheOk({ ok: true, info })
+        const info = await this.ytdlp.fetchInfo(effective, netOverride)
+        return cacheOk(withUw({ ok: true, info }))
       } catch (err) {
         const code = err instanceof YtDlpError ? err.code : 'unknown'
         const detail = err instanceof Error ? err.message : String(err)
@@ -686,16 +1032,21 @@ export class QueueManager extends EventEmitter {
           'error',
           `fetchInfo failed: ${url.trim()} code=${code} detail=${detail.slice(0, 300)}`
         )
-        if (code === 'unsupported' || code === 'unknown' || code === 'not-found') {
-          const pf = await this.headPlainFile(url.trim())
-          if (pf) return cacheOk({ ok: true, plainFile: pf })
+        if (
+          code === 'unsupported' ||
+          code === 'unknown' ||
+          code === 'not-found' ||
+          code === 'gone'
+        ) {
+          const pf = await this.headPlainFile(effective)
+          if (pf) return cacheOk(withUw({ ok: true, plainFile: pf }))
         }
-        return { ok: false, error: code, errorDetail: detail.slice(0, 300) || undefined }
+        return withUw({ ok: false, error: code, errorDetail: detail.slice(0, 300) || undefined })
       }
     }
-    const pf = await this.headPlainFile(url.trim())
-    if (pf) return cacheOk({ ok: true, plainFile: pf })
-    return { ok: false, error: 'engine-missing' }
+    const pf = await this.headPlainFile(effective)
+    if (pf) return cacheOk(withUw({ ok: true, plainFile: pf }))
+    return withUw({ ok: false, error: 'engine-missing' })
   }
 
   private async headPlainFile(url: string): Promise<PlainFileInfo | null> {
@@ -710,6 +1061,7 @@ export class QueueManager extends EventEmitter {
       const filename = filenameFromUrl(url, head.headers.get('content-disposition'))
       const len = Number(head.headers.get('content-length') ?? 0)
       return {
+        url,
         filename,
         size: Number.isFinite(len) && len > 0 ? len : null,
         contentType: contentType || null
@@ -724,6 +1076,9 @@ export class QueueManager extends EventEmitter {
     saveDir?: string,
     opts?: { skipDuplicateCheck?: boolean; mirrors?: string[]; category?: string | null }
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
+    // v1.6: unwrap wrappers/shorteners/base64 schemes first — the
+    // stored URL (and everything downstream) is the real target.
+    url = (await unwrapUrl(url.trim(), (u, init) => fetch(u, init))).url
     let parsed: URL
     try {
       parsed = new URL(url.trim())
@@ -825,7 +1180,10 @@ export class QueueManager extends EventEmitter {
         saveDir: dir,
         totalBytes: totalBytes > 0 ? totalBytes : null,
         remoteId: null,
-        formatId: null
+        formatId: null,
+        // v1.6: kind-aware — a completed video row must not block a
+        // same-URL file/audio download (and vice versa).
+        kind: kindFromCategory(filename)
       })
       if (dup.duplicate) {
         this.emitToast({ key: 'toast.duplicateSkipped' })
@@ -835,7 +1193,9 @@ export class QueueManager extends EventEmitter {
     // Issue #1: a download started for this URL — drop its cached info.
     this.fetchInfoCache.deleteForUrl(url.trim())
     mkdirSync(dir, { recursive: true })
-    const savePath = this.resolveUniqueSavePath(dir, filename)
+    // v1.6: a taken path enters the conflict queue instead of being
+    // silently renamed to "name (1)".
+    const { savePath, conflict } = this.resolveSavePathWithConflict(dir, filename)
     const id = randomUUID()
     const now = Date.now()
     const info: DownloadInfo = {
@@ -868,6 +1228,11 @@ export class QueueManager extends EventEmitter {
       category: category as DownloadCategory,
       sha256: null,
       sha256CheckedAt: null,
+      ...freshResilience(),
+      nameConflict: conflict !== null,
+      conflictExistingSize: conflict?.size ?? null,
+      conflictExistingAt: conflict?.at ?? null,
+      conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail()
     }
     this.db.insertDownload({
@@ -883,7 +1248,8 @@ export class QueueManager extends EventEmitter {
       site: info.site,
       createdAt: info.createdAt,
       sortOrder: info.sortOrder,
-      engine: 'aria2'
+      engine: 'aria2',
+      nameConflict: info.nameConflict
     })
     this.downloads.set(id, info)
     // Next-level: mirrors ride along to startDownload (aria2.addUris).
@@ -891,6 +1257,7 @@ export class QueueManager extends EventEmitter {
       this.extMirrorUrls.set(id, opts.mirrors)
     }
     this.emitStatus(id)
+    if (conflict) this.emitToast({ key: 'toast.nameConflict', params: { filename: info.filename } })
     void this.pump()
     return { ok: true, id }
   }
@@ -902,6 +1269,8 @@ export class QueueManager extends EventEmitter {
     error?: string
     errorDetail?: string
   }> {
+    // v1.6: unwrap wrappers/shorteners — the stored URL is the target.
+    opts = { ...opts, url: (await unwrapUrl(opts.url.trim(), (u, init) => fetch(u, init))).url }
     let parsed: URL
     try {
       parsed = new URL(opts.url.trim())
@@ -983,7 +1352,9 @@ export class QueueManager extends EventEmitter {
         saveDir: dir,
         totalBytes: opts.totalBytes ?? null,
         remoteId: opts.videoId && opts.extractor ? `${opts.extractor}:${opts.videoId}` : null,
-        formatId: opts.formatId ?? null
+        formatId: opts.formatId ?? null,
+        // v1.6: kind-aware duplicate check (video ≠ audio ≠ other format).
+        kind: opts.kind
       })
       if (dup.duplicate) {
         this.emitToast({ key: 'toast.duplicateSkipped' })
@@ -993,7 +1364,8 @@ export class QueueManager extends EventEmitter {
     // Issue #1: a download started for this URL — drop its cached info.
     this.fetchInfoCache.deleteForUrl(opts.url.trim())
     mkdirSync(dir, { recursive: true })
-    const savePath = this.resolveUniqueSavePath(dir, filename)
+    // v1.6: a taken path enters the conflict queue (no silent rename).
+    const { savePath, conflict } = this.resolveSavePathWithConflict(dir, filename)
     const id = randomUUID()
     const now = Date.now()
     const state: YtDlpState = {
@@ -1043,6 +1415,11 @@ export class QueueManager extends EventEmitter {
       category: category as DownloadCategory,
       sha256: null,
       sha256CheckedAt: null,
+      ...freshResilience(),
+      nameConflict: conflict !== null,
+      conflictExistingSize: conflict?.size ?? null,
+      conflictExistingAt: conflict?.at ?? null,
+      conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail()
     }
     this.db.insertDownload({
@@ -1062,6 +1439,7 @@ export class QueueManager extends EventEmitter {
       createdAt: info.createdAt,
       sortOrder: info.sortOrder,
       engine: 'ytdlp',
+      nameConflict: info.nameConflict,
       // Phase 7: remote_id = "<extractor>:<videoId>" (duplicate detection).
       remoteId: opts.videoId && opts.extractor ? `${opts.extractor}:${opts.videoId}` : null,
       formatId: opts.formatId,
@@ -1070,6 +1448,7 @@ export class QueueManager extends EventEmitter {
     })
     this.downloads.set(id, info)
     this.emitStatus(id)
+    if (conflict) this.emitToast({ key: 'toast.nameConflict', params: { filename: info.filename } })
     void this.pump()
     return { ok: true, id }
   }
@@ -1084,6 +1463,8 @@ export class QueueManager extends EventEmitter {
     url: string,
     saveDir?: string
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
+    // v1.6: unwrap wrappers/shorteners first.
+    url = (await unwrapUrl(url.trim(), (u, init) => fetch(u, init))).url
     let parsed: URL
     try {
       parsed = new URL(url.trim())
@@ -1117,7 +1498,8 @@ export class QueueManager extends EventEmitter {
     this.fetchInfoCache.deleteForUrl(url.trim())
     mkdirSync(dir, { recursive: true })
     const filename = sanitizeFilename(title) + '.jpg'
-    const savePath = this.resolveUniqueSavePath(dir, filename)
+    // v1.6: conflict queue instead of a silent rename, like the rest.
+    const { savePath, conflict } = this.resolveSavePathWithConflict(dir, filename)
     const id = randomUUID()
     const now = Date.now()
     const state: YtDlpState = { thumbnailOnly: true, container: 'mp4' }
@@ -1151,6 +1533,11 @@ export class QueueManager extends EventEmitter {
       category: 'Images' as DownloadCategory,
       sha256: null,
       sha256CheckedAt: null,
+      ...freshResilience(),
+      nameConflict: conflict !== null,
+      conflictExistingSize: conflict?.size ?? null,
+      conflictExistingAt: conflict?.at ?? null,
+      conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail()
     }
     this.db.insertDownload({
@@ -1169,12 +1556,14 @@ export class QueueManager extends EventEmitter {
       createdAt: info.createdAt,
       sortOrder: info.sortOrder,
       engine: 'ytdlp',
+      nameConflict: info.nameConflict,
       formatId: null,
       formatString: null,
       ytdlpState: info.ytdlpState
     })
     this.downloads.set(id, info)
     this.emitStatus(id)
+    if (conflict) this.emitToast({ key: 'toast.nameConflict', params: { filename: info.filename } })
     void this.pump()
     return { ok: true, id }
   }
@@ -1638,6 +2027,10 @@ export class QueueManager extends EventEmitter {
     this.pumping = true
     try {
       for (;;) {
+        // v1.6: re-check every round — a startDownload that bails out
+        // on shutdown leaves its row queued, and without this the
+        // loop would spin on it forever.
+        if (this.shutDown) return
         const s = this.settings.get()
         const activeCount = [...this.downloads.values()].filter(
           (d) => d.status === 'downloading'
@@ -1648,7 +2041,8 @@ export class QueueManager extends EventEmitter {
         // unchanged — list() still returns newest first.
         // Next-level: pinned rows start before every unpinned one.
         const next = [...this.downloads.values()]
-          .filter((d) => d.status === 'queued')
+          // v1.6: conflicted rows wait for the user's choice.
+          .filter((d) => d.status === 'queued' && !d.nameConflict)
           .sort(
             (a, b) =>
               Number(b.pinned) - Number(a.pinned) ||
@@ -1704,8 +2098,15 @@ export class QueueManager extends EventEmitter {
     totalBytes: number | null
     remoteId?: string | null
     formatId?: string | null
+    /** v1.6: kind-aware URL matching (video ≠ audio ≠ file). */
+    kind?: DownloadKind | null
   }): DuplicateInfo {
-    const row = this.db.findCompletedDuplicate(q.url, q.remoteId ?? null, q.formatId ?? null)
+    const row = this.db.findCompletedDuplicate(
+      q.url,
+      q.remoteId ?? null,
+      q.formatId ?? null,
+      q.kind ?? null
+    )
     if (row) {
       return {
         duplicate: true,
@@ -1862,6 +2263,7 @@ export class QueueManager extends EventEmitter {
   }
 
   private async startDownload(d: DownloadInfo): Promise<void> {
+    if (this.shutDown) return
     if (d.engine === 'ytdlp') {
       await this.startYtDlp(d)
       return
@@ -1893,14 +2295,17 @@ export class QueueManager extends EventEmitter {
     }
     const effLimit = this.effectiveLimitKBps(d)
     // Phase 7: Smart Download — connections from the measured network
-    // class (fast 16 / medium 16 / slow 8 / unstable 4; aria2 caps -x/-s
-    // at 16). When Smart Download is off,
-    // the Settings value is used as before.
-    const conns = s.smartDownload ? this.adaptive.connections() : s.connectionsPerDownload
-    this.lastAdaptiveConns = conns
+    // class (fast 16 / medium 16 / slow 8 / unstable 4). When Smart
+    // Download is off, the Settings value is used as before.
+    // v1.6: a per-task tuner override wins over both. aria2 caps
+    // max-connection-per-server at 16; split may go to 32 (extra
+    // splits help when mirrors/multiple servers serve the file).
+    const autoConns = s.smartDownload ? this.adaptive.connections() : s.connectionsPerDownload
+    const conns = d.connectionsOverride > 0 ? d.connectionsOverride : autoConns
+    this.lastAdaptiveConns = autoConns
     const opts: Record<string, string | string[]> = {
       dir: dirname(d.savePath),
-      'max-connection-per-server': String(conns),
+      'max-connection-per-server': String(Math.min(16, conns)),
       split: String(conns),
       continue: 'true',
       'allow-overwrite': 'false',
@@ -1918,16 +2323,44 @@ export class QueueManager extends EventEmitter {
     // Referer / Cookie). aria2's `header` option takes a list of strings.
     const ext = this.extHeaders.get(d.id)
     if (ext && ext.length > 0) opts['header'] = ext
+    // v1.6: GitHub/HF mirror race — probe the original + configured
+    // mirror templates in parallel; the fastest validated candidate
+    // leads, the rest become aria2 fallback URIs. With no templates
+    // configured this is a no-op (original-only). Credential headers
+    // are stripped when a mirror is in play: aria2 sends `header` to
+    // every URI, and origin cookies must not leak to a mirror.
+    let raceWinner: string | null = null
+    let raceFallbacks: string[] = []
+    if (s.mirrorRaceEnabled && !isTorrentUrl(d.url) && isMirrorEligible(d.url)) {
+      const candidates = buildMirrorCandidates(d.url, s.mirrorTemplates)
+      if (candidates.length > 1) {
+        const race = await raceMirrors(candidates, makeMirrorProbe())
+        raceWinner = race.winner
+        raceFallbacks = race.fallbacks
+        logMain(
+          'info',
+          `mirror race ${d.filename}: winner=${race.winner} fallbacks=${race.fallbacks.length} usedMirror=${race.usedMirror}`
+        )
+        if (race.usedMirror && ext && ext.length > 0) {
+          const stripped = stripAuthHeaders(ext)
+          if (stripped.length > 0) opts['header'] = stripped
+          else delete opts['header']
+        }
+      }
+    }
     try {
       // Next-level: mirrors ride along when the Local API sent them —
       // aria2 tries them for the same file when the main URL stalls.
-      const mirrors = this.extMirrorUrls.get(d.id)
+      // v1.6: race fallbacks join them behind the race winner.
+      const extMirrors = this.extMirrorUrls.get(d.id) ?? []
+      const mirrors = [...raceFallbacks, ...extMirrors]
+      const mainUrl = raceWinner ?? d.url
       const gid =
-        mirrors && mirrors.length > 0
-          ? await aria2.addUris(d.url, mirrors, opts)
+        mirrors.length > 0
+          ? await aria2.addUris(mainUrl, mirrors, opts)
           : d.url.startsWith('file:')
             ? await aria2.addTorrent(readFileSync(fileURLToPath(d.url)).toString('base64'), opts)
-            : await aria2.addUri(d.url, opts)
+            : await aria2.addUri(mainUrl, opts)
       // Phase 7: addUri does NOT apply the global option — aria2 keeps
       // whatever max-overall-download-limit it already had (e.g. 200 KB/s
       // from an earlier limit). Sync it explicitly, so a limit that was
@@ -1941,6 +2374,9 @@ export class QueueManager extends EventEmitter {
       } catch {
         // Best-effort: the per-download cap still applies.
       }
+      // v1.6: shutdown raced this start — leave the row queued in the
+      // db for the next launch instead of writing into a closing db.
+      if (this.shutDown) return
       d.status = 'downloading'
       d.startedAt = d.startedAt ?? Date.now()
       d.errorCode = null
@@ -1955,7 +2391,7 @@ export class QueueManager extends EventEmitter {
       this.emitStatus(d.id)
       this.ensurePoller()
     } catch (err) {
-      this.fail(d, 'engine', (err as Error).message)
+      if (!this.shutDown) this.fail(d, 'engine', (err as Error).message)
     }
   }
 
@@ -2033,7 +2469,9 @@ export class QueueManager extends EventEmitter {
     error?: string
     errorDetail?: string
   }> {
-    const trimmed = url.trim()
+    // v1.6: unwrap wrappers/shorteners before routing (a t.co link to
+    // a playlist must still be recognized as a playlist).
+    const trimmed = (await unwrapUrl(url.trim(), (u, init) => fetch(u, init))).url
     let parsed: URL
     try {
       parsed = new URL(trimmed)
@@ -2399,7 +2837,9 @@ export class QueueManager extends EventEmitter {
   }
 
   private ensurePoller(): void {
-    if (this.pollTimer) return
+    // v1.6: a startDownload still in flight during shutdown must not
+    // re-arm the poller after stopPoller ran (it would tick forever).
+    if (this.pollTimer || this.shutDown) return
     this.pollTimer = setInterval(() => void this.pollTick(), 500)
   }
 
@@ -2411,6 +2851,7 @@ export class QueueManager extends EventEmitter {
   }
 
   private async pollTick(): Promise<void> {
+    if (this.shutDown) return
     const hasAria2 = [...this.active.values()].some((e) => e.gid)
     if (!hasAria2) {
       this.stopPoller()
@@ -2500,7 +2941,9 @@ export class QueueManager extends EventEmitter {
         if (st.status === 'complete') {
           await this.complete(id)
         } else if (st.status === 'error') {
-          await this.handleError(id, st.errorMessage ?? st.errorCode ?? 'aria2 error')
+          // v1.6: pass aria2's numeric errorCode too — the taxonomy
+          // maps it precisely (13 = name conflict, 9 = disk full, ...).
+          await this.handleError(id, st.errorMessage ?? 'aria2 error', undefined, st.errorCode)
         } else if (st.status === 'removed') {
           this.active.delete(id)
         }
@@ -2529,11 +2972,13 @@ export class QueueManager extends EventEmitter {
       if (now - this.lastAdaptiveAt >= 10_000 && conns !== this.lastAdaptiveConns) {
         this.lastAdaptiveAt = now
         this.lastAdaptiveConns = conns
-        for (const aentry of [...this.active.values()]) {
+        for (const [aid, aentry] of [...this.active.entries()]) {
           if (!aentry.gid) continue
+          // v1.6: a per-task tuner override wins over the adaptive class.
+          if ((this.downloads.get(aid)?.connectionsOverride ?? 0) > 0) continue
           try {
             await aria2.changeOption(aentry.gid, {
-              'max-connection-per-server': String(conns),
+              'max-connection-per-server': String(Math.min(16, conns)),
               split: String(conns)
             })
           } catch {
@@ -2627,19 +3072,55 @@ export class QueueManager extends EventEmitter {
     }
   }
 
-  private async handleError(id: string, raw: string, codeOverride?: string): Promise<void> {
+  private async handleError(
+    id: string,
+    raw: string,
+    codeOverride?: string,
+    aria2Code?: string | null
+  ): Promise<void> {
     const d = this.downloads.get(id)
     if (!d) return
     this.active.delete(id)
-    const mapped = codeOverride ? { code: codeOverride, raw } : mapEngineError(raw)
+    // v1.6: the taxonomy decides what the failure means — category,
+    // UI code, and whether an automatic retry can ever help.
+    const classified = classifyDownloadError({ raw, aria2Code, codeOverride })
     // A resume-state mismatch is a user decision, never an auto-retry.
-    if (mapped.code === 'resume-state-mismatch') {
-      this.fail(d, mapped.code, raw)
+    if (classified.code === 'resume-state-mismatch') {
+      this.fail(d, classified.code, raw)
+      return
+    }
+    // v1.6: aria2 found the target path taken (errorCode 13 — a file
+    // appeared between add and start). That is a name conflict, not a
+    // failure: park the row in the conflict queue for the dialog.
+    if (classified.category === 'name-conflict') {
+      d.nameConflict = true
+      d.status = 'queued'
+      d.speedBps = 0
+      d.etaSeconds = null
+      d.errorCode = null
+      d.errorMessage = null
+      this.refreshConflictInfo(d)
+      this.db.updateDownload(id, {
+        status: 'queued',
+        nameConflict: true,
+        errorCode: null,
+        errorMessage: null
+      })
+      this.emitStatus(id)
+      this.emitToast({ key: 'toast.nameConflict', params: { filename: d.filename } })
+      void this.pump()
       return
     }
     // Phase 7: Smart Download — network failures feed the classifier.
-    if (mapped.code === 'network' || mapped.code === 'timeout') {
+    if (classified.code === 'network' || classified.code === 'timeout') {
       this.adaptive.noteFailure()
+    }
+    // v1.6: permanent failures (404/410/403, disk full, DRM, ...) fail
+    // immediately — retrying the same request cannot succeed and only
+    // delays the useful message + suggested action.
+    if (classified.permanent) {
+      this.fail(d, classified.code, raw)
+      return
     }
     const retries = this.retryCount.get(id) ?? 0
     const maxRetry = this.settings.get().autoRetry
@@ -2660,7 +3141,7 @@ export class QueueManager extends EventEmitter {
       setTimeout(() => void this.pump(), delay)
       return
     }
-    this.fail(d, mapped.code, raw)
+    this.fail(d, classified.code, raw)
   }
 
   private fail(d: DownloadInfo, code: string, raw: string): void {
@@ -2764,7 +3245,12 @@ export class QueueManager extends EventEmitter {
       status: d.status,
       errorCode: d.errorCode,
       errorMessage: d.errorMessage,
-      networkClass: this.adaptive.classify()
+      networkClass: this.adaptive.classify(),
+      // v1.6: conflict state rides along so the dialog opens live.
+      nameConflict: d.nameConflict,
+      conflictExistingSize: d.conflictExistingSize,
+      conflictExistingAt: d.conflictExistingAt,
+      conflictOwnedLive: d.conflictOwnedLive
     }
     this.emit('status', payload)
   }

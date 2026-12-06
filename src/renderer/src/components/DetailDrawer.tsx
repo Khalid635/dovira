@@ -1,10 +1,16 @@
 import { useEffect, useState } from 'react'
 import { useStore, useT } from '../store'
 import { formatBytes, formatEta, formatSpeed, formatTime, errorKey } from '../util/format'
+import { errorAction, errorActionKey } from '../util/errorActions'
 import { speedGraphPolyline } from '../util/graph'
 import { countDownloadedPieces, percentOf } from '../util/pieces'
 import { CATEGORY_LIST, categoryOf } from '../util/categories'
-import type { DownloadCategory, DownloadInfo, FileChecksumResult } from '../../../main/types'
+import type {
+  DownloadCategory,
+  DownloadInfo,
+  FileChecksumResult,
+  RelinkResult
+} from '../../../main/types'
 import ChunkMap from './ChunkMap'
 import {
   IconCheck,
@@ -81,11 +87,20 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
   const verifyChecksum = useStore((s) => s.verifyChecksum)
   const settings = useStore((s) => s.settings)
   const setDownloadSpeedLimit = useStore((s) => s.setDownloadSpeedLimit)
+  const setDownloadConnections = useStore((s) => s.setDownloadConnections)
+  const resolveNameConflict = useStore((s) => s.resolveNameConflict)
+  const relinkDownload = useStore((s) => s.relinkDownload)
   const [expected, setExpected] = useState('')
   const [checksum, setChecksum] = useState<FileChecksumResult | null>(null)
   const [checksumBusy, setChecksumBusy] = useState(false)
   const [category, setCategory] = useState<DownloadCategory>(() => categoryOf(d))
   const [moveFile, setMoveFile] = useState(true)
+  // v1.6: relink form + connection tuner local state.
+  const [relinkOpen, setRelinkOpen] = useState(false)
+  const [relinkUrl, setRelinkUrl] = useState('')
+  const [relinkBusy, setRelinkBusy] = useState(false)
+  const [relinkResult, setRelinkResult] = useState<RelinkResult | null>(null)
+  const [connValue, setConnValue] = useState(d.connectionsOverride)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -113,6 +128,28 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
       void useStore.getState().refresh()
     })
   }
+
+  // v1.6: relink is for plain-file (aria2) rows that failed or stalled.
+  const canRelink =
+    d.engine === 'aria2' &&
+    !isTorrent &&
+    (d.status === 'failed' || d.status === 'paused' || d.status === 'downloading')
+  const runRelink = (force: boolean): void => {
+    const url = relinkUrl.trim()
+    if (!url) return
+    setRelinkBusy(true)
+    void relinkDownload(d.id, url, force)
+      .then((res) => {
+        setRelinkResult(res)
+        if (res.ok) {
+          setRelinkOpen(false)
+          setRelinkUrl('')
+        }
+      })
+      .finally(() => setRelinkBusy(false))
+  }
+  const action = errorAction(d.errorCode)
+  const actionKey = errorActionKey(d.errorCode)
 
   return (
     <>
@@ -187,6 +224,11 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
                   <IconRetry size={14} /> {t('card.retry')}
                 </button>
               )}
+              {canRelink && d.status !== 'failed' && (
+                <button className="btn btn-sm" onClick={() => setRelinkOpen((v) => !v)}>
+                  {t('drawer.relink')}
+                </button>
+              )}
               {d.status === 'completed' && (
                 <>
                   <button
@@ -215,7 +257,117 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
             {d.status === 'failed' && (
               <div className="drawer-error">
                 {t(errorKey(d.errorCode))}
+                {actionKey && <div className="drawer-error-action">{t(actionKey)}</div>}
                 {d.errorMessage && <div className="drawer-error-detail">{d.errorMessage}</div>}
+                <div className="drawer-error-buttons">
+                  {canRelink && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      data-testid="relink-open"
+                      onClick={() => setRelinkOpen((v) => !v)}
+                    >
+                      {t('drawer.relink')}
+                    </button>
+                  )}
+                  {action === 'free-space' && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => void window.dovira.showInFolder(d.id)}
+                    >
+                      <IconFolder size={14} /> {t('card.showInFolder')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {d.nameConflict && (
+              <div className="drawer-conflict" data-testid="drawer-conflict">
+                <div className="font-medium">{t('conflict.title')}</div>
+                <p className="drawer-note">
+                  {t('conflict.body', { filename: d.filename })}
+                  {d.conflictExistingSize !== null &&
+                    ` ${t('conflict.existing', {
+                      size: formatBytes(d.conflictExistingSize),
+                      date: d.conflictExistingAt ? formatTime(d.conflictExistingAt) : ''
+                    })}`}
+                </p>
+                {d.conflictOwnedLive && <p className="drawer-note">{t('conflict.ownedLive')}</p>}
+                <div className="drawer-error-buttons">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={d.conflictOwnedLive}
+                    onClick={() => void resolveNameConflict(d.id, 'overwrite', false)}
+                  >
+                    {t('conflict.overwrite')}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => void resolveNameConflict(d.id, 'rename', false)}
+                  >
+                    {t('conflict.rename')}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => void resolveNameConflict(d.id, 'skip', false)}
+                  >
+                    {t('conflict.skip')}
+                  </button>
+                </div>
+              </div>
+            )}
+            {canRelink && (relinkOpen || relinkResult?.error === 'relink-mismatch') && (
+              <div className="drawer-relink" data-testid="relink-form">
+                <div className="font-medium">{t('drawer.relinkTitle')}</div>
+                <p className="drawer-note">{t('drawer.relinkHint')}</p>
+                <input
+                  className="input mt-2 w-full text-[12px]"
+                  placeholder={t('drawer.relinkPlaceholder')}
+                  value={relinkUrl}
+                  onChange={(e) => setRelinkUrl(e.target.value)}
+                  aria-label={t('drawer.relinkTitle')}
+                  data-testid="relink-input"
+                />
+                {relinkResult && !relinkResult.ok && relinkResult.error === 'relink-mismatch' && (
+                  <div className="drawer-error mt-2" data-testid="relink-mismatch">
+                    {t('drawer.relinkMismatch', {
+                      probed:
+                        relinkResult.probedSize !== null && relinkResult.probedSize !== undefined
+                          ? formatBytes(relinkResult.probedSize)
+                          : '?',
+                      current:
+                        relinkResult.currentSize !== null && relinkResult.currentSize !== undefined
+                          ? formatBytes(relinkResult.currentSize)
+                          : '?'
+                    })}
+                    <div className="drawer-error-buttons">
+                      <button
+                        className="btn btn-sm"
+                        disabled={relinkBusy}
+                        onClick={() => runRelink(true)}
+                      >
+                        {t('drawer.relinkRestart')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {relinkResult && !relinkResult.ok && relinkResult.error !== 'relink-mismatch' && (
+                  <div className="drawer-error mt-2">{t('drawer.relinkFailed')}</div>
+                )}
+                {relinkResult?.ok && (
+                  <div className="drawer-note mt-2" data-testid="relink-ok">
+                    {relinkResult.resumed ? t('drawer.relinkResumed') : t('drawer.relinkStarted')}
+                  </div>
+                )}
+                <div className="drawer-error-buttons">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    data-testid="relink-submit"
+                    disabled={relinkBusy || !relinkUrl.trim()}
+                    onClick={() => runRelink(false)}
+                  >
+                    {relinkBusy ? t('drawer.relinkChecking') : t('drawer.relinkSubmit')}
+                  </button>
+                </div>
               </div>
             )}
           </section>
@@ -272,6 +424,52 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
                     {t('status.limited')} · {formatSpeed(effLimit * 1024)}
                   </span>
                 )}
+              </div>
+            )}
+            {d.engine === 'aria2' && !isTorrent && (
+              <div className="drawer-tuner" data-testid="conn-tuner">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[12px] text-[var(--muted)]">
+                    {t('drawer.connectionsTuner')}
+                  </span>
+                  <span className="badge badge-downloading tabular-nums">
+                    {connValue === 0 ? t('drawer.connectionsAuto') : connValue}
+                  </span>
+                  {d.status === 'downloading' && (
+                    <span className="text-[12px] tabular-nums text-[var(--muted)]">
+                      {t('card.connections', { n: d.connections })}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    type="range"
+                    min={1}
+                    max={32}
+                    step={1}
+                    value={connValue === 0 ? 16 : connValue}
+                    disabled={connValue === 0}
+                    onChange={(e) => setConnValue(Number(e.target.value))}
+                    onMouseUp={() => void setDownloadConnections(d.id, connValue)}
+                    onKeyUp={() => void setDownloadConnections(d.id, connValue)}
+                    aria-label={t('drawer.connectionsTuner')}
+                    data-testid="conn-slider"
+                    className="flex-1"
+                  />
+                  <label className="selection-check">
+                    <input
+                      type="checkbox"
+                      checked={connValue === 0}
+                      onChange={(e) => {
+                        const v = e.target.checked ? 0 : 16
+                        setConnValue(v)
+                        void setDownloadConnections(d.id, v)
+                      }}
+                    />
+                    {t('drawer.connectionsAuto')}
+                  </label>
+                </div>
+                <p className="drawer-note">{t('drawer.connectionsHint')}</p>
               </div>
             )}
           </section>
