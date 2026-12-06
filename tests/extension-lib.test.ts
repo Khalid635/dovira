@@ -11,9 +11,14 @@ import {
   MIN_VIDEO_HEIGHT,
   MIN_VIDEO_WIDTH,
   formatNetscapeCookies,
+  isBareOriginUrl,
   isDownloadableVideo,
+  isSpaVideoHost,
   isSupportedUrl,
-  pickVideoDownloadUrl
+  isVideoPageUrl,
+  pickSniffedMediaUrl,
+  pickVideoDownloadUrl,
+  resolveVideoPageUrl
 } from '../extension/src/lib.ts'
 
 /**
@@ -160,6 +165,306 @@ describe('extension lib — floating button helpers (next-level)', () => {
     assert.equal(MIN_VIDEO_WIDTH, 200)
     assert.equal(MIN_VIDEO_HEIGHT, 120)
     assert.equal(MIN_VIDEO_DURATION_SECONDS, 3)
+  })
+})
+
+describe('extension lib — takeover URL resolution (2026-12-06 FB origin bug)', () => {
+  it('bare origins are detected on every host', () => {
+    assert.equal(isBareOriginUrl('https://www.facebook.com/'), true)
+    assert.equal(isBareOriginUrl('https://www.facebook.com'), true)
+    assert.equal(isBareOriginUrl('https://www.youtube.com/'), true)
+    assert.equal(isBareOriginUrl('https://example.com/'), true)
+    assert.equal(isBareOriginUrl('https://www.facebook.com/watch?v=1'), false)
+    assert.equal(isBareOriginUrl('https://example.com/?v=1'), false)
+    assert.equal(isBareOriginUrl('blob:https://www.facebook.com/x'), false)
+    assert.equal(isBareOriginUrl('not a url'), false)
+  })
+
+  it('video page patterns per site family', () => {
+    const yes = [
+      'https://www.facebook.com/watch?v=123456',
+      'https://www.facebook.com/reel/987654',
+      'https://www.facebook.com/LiveShopping/videos/123456',
+      'https://www.facebook.com/share/r/abc123/',
+      'https://www.facebook.com/share/v/abc123/',
+      'https://fb.watch/abc123/',
+      'https://www.instagram.com/reel/Cxyz/',
+      'https://www.instagram.com/p/Cxyz/',
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      'https://www.youtube.com/shorts/abc123',
+      'https://www.youtube.com/live/abc123',
+      'https://youtu.be/dQw4w9WgXcQ',
+      'https://www.tiktok.com/@user/video/7300000000000000000',
+      'https://x.com/user/status/1700000000000000000',
+      'https://www.reddit.com/r/videos/comments/abc123/title/',
+      'https://vimeo.com/123456789',
+      'https://www.dailymotion.com/video/x8abc',
+      'https://www.twitch.tv/videos/123456789',
+      'https://example.com/articles/story'
+    ]
+    for (const u of yes) assert.equal(isVideoPageUrl(u), true, u)
+    const no = [
+      'https://www.facebook.com/',
+      'https://www.facebook.com/LiveShopping',
+      'https://www.instagram.com/',
+      'https://www.instagram.com/explore/',
+      'https://www.youtube.com/',
+      'https://www.youtube.com/feed/subscriptions',
+      'https://www.tiktok.com/',
+      'https://www.tiktok.com/@user',
+      'https://x.com/home',
+      'https://www.reddit.com/',
+      'https://example.com/'
+    ]
+    for (const u of no) assert.equal(isVideoPageUrl(u), false, u)
+  })
+
+  it('SPA hosts are recognized', () => {
+    assert.equal(isSpaVideoHost('https://www.facebook.com/'), true)
+    assert.equal(isSpaVideoHost('https://m.youtube.com/watch?v=1'), true)
+    assert.equal(isSpaVideoHost('https://example.com/watch'), false)
+  })
+
+  it('FB reel overlay at the bare origin resolves the reel anchor (acceptance)', () => {
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        anchorHrefs: ['https://www.facebook.com/reel/987654321']
+      }),
+      'https://www.facebook.com/reel/987654321'
+    )
+  })
+
+  it('FB feed with several videos resolves the clicked card (nearest anchor first)', () => {
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        anchorHrefs: [
+          'https://www.facebook.com/LiveShopping/videos/222',
+          'https://www.facebook.com/OtherPage/videos/111',
+          'https://www.facebook.com/reel/333'
+        ]
+      }),
+      'https://www.facebook.com/LiveShopping/videos/222'
+    )
+  })
+
+  it('FB watch page trusts its own URL; share links resolve', () => {
+    assert.equal(
+      resolveVideoPageUrl({ pageUrl: 'https://www.facebook.com/watch?v=42' }),
+      'https://www.facebook.com/watch?v=42'
+    )
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        anchorHrefs: ['https://www.facebook.com/share/r/xyz789/']
+      }),
+      'https://www.facebook.com/share/r/xyz789/'
+    )
+  })
+
+  it('FB data-video-id builds a watch URL when no anchor exists', () => {
+    assert.equal(
+      resolveVideoPageUrl({ pageUrl: 'https://www.facebook.com/', dataVideoId: '555000111' }),
+      'https://www.facebook.com/watch?v=555000111'
+    )
+  })
+
+  it('root-only pages resolve to null (no-send, never a bare origin)', () => {
+    assert.equal(resolveVideoPageUrl({ pageUrl: 'https://www.facebook.com/' }), null)
+    assert.equal(resolveVideoPageUrl({ pageUrl: 'https://www.instagram.com/' }), null)
+    assert.equal(resolveVideoPageUrl({ pageUrl: 'https://example.com/' }), null)
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        anchorHrefs: ['https://www.facebook.com/LiveShopping', 'https://www.youtube.com/watch?v=1']
+      }),
+      null
+    )
+  })
+
+  it('IG reel modal, YT shorts, TikTok, X resolve from anchors at SPA roots', () => {
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.instagram.com/',
+        anchorHrefs: ['https://www.instagram.com/reel/Cabc/']
+      }),
+      'https://www.instagram.com/reel/Cabc/'
+    )
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.youtube.com/',
+        anchorHrefs: ['https://www.youtube.com/shorts/xyz']
+      }),
+      'https://www.youtube.com/shorts/xyz'
+    )
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.tiktok.com/',
+        anchorHrefs: ['https://www.tiktok.com/@chef/video/7311111111111111111']
+      }),
+      'https://www.tiktok.com/@chef/video/7311111111111111111'
+    )
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://x.com/home',
+        anchorHrefs: ['https://x.com/user/status/1700000000000000001']
+      }),
+      'https://x.com/user/status/1700000000000000001'
+    )
+  })
+
+  it('og:url and canonical fill in when anchors are absent', () => {
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        ogUrl: 'https://www.facebook.com/watch?v=777'
+      }),
+      'https://www.facebook.com/watch?v=777'
+    )
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://example.com/',
+        canonicalUrl: 'https://example.com/videos/story'
+      }),
+      'https://example.com/videos/story'
+    )
+  })
+
+  it('generic pages keep the page URL; cross-site anchors are ignored', () => {
+    assert.equal(
+      resolveVideoPageUrl({ pageUrl: 'https://example.com/articles/story' }),
+      'https://example.com/articles/story'
+    )
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        anchorHrefs: ['https://www.instagram.com/reel/Cabc/']
+      }),
+      null
+    )
+  })
+
+  it('pickVideoDownloadUrl never returns a bare origin', () => {
+    assert.equal(
+      pickVideoDownloadUrl(['blob:https://www.facebook.com/x'], 'https://www.facebook.com/'),
+      null
+    )
+    assert.equal(pickVideoDownloadUrl([null], 'https://www.youtube.com/'), null)
+    assert.equal(
+      pickVideoDownloadUrl(['https://cdn.example.com/clip.mp4'], 'https://www.facebook.com/'),
+      'https://cdn.example.com/clip.mp4'
+    )
+  })
+
+  it('sniffed fallback prefers manifests, then video, most recent first', () => {
+    const res = [
+      { url: 'https://cdn.example.com/seg1.ts', kind: 'segment', lastSeenAt: 300 },
+      { url: 'https://cdn.example.com/movie.mp4', kind: 'video', lastSeenAt: 200 },
+      { url: 'https://cdn.example.com/master.m3u8', kind: 'hls', lastSeenAt: 100 },
+      { url: 'https://cdn.example.com/poster.jpg', kind: 'image', lastSeenAt: 400 }
+    ]
+    assert.equal(pickSniffedMediaUrl(res), 'https://cdn.example.com/master.m3u8')
+    assert.equal(
+      pickSniffedMediaUrl(res.filter((r) => r.kind !== 'hls')),
+      'https://cdn.example.com/movie.mp4'
+    )
+    assert.equal(pickSniffedMediaUrl([]), null)
+    assert.equal(
+      pickSniffedMediaUrl([
+        { url: 'https://cdn.example.com/a.mp4', kind: 'video', lastSeenAt: 1 },
+        { url: 'https://cdn.example.com/b.mp4', kind: 'video', lastSeenAt: 2 }
+      ]),
+      'https://cdn.example.com/b.mp4'
+    )
+  })
+})
+
+describe('extension content/background <-> lib resolution drift guard', () => {
+  function loadContentHelpers(): {
+    isBareOriginUrl: (u: string) => boolean
+    isVideoPageUrl: (u: string) => boolean
+    resolveVideoPageUrl: (c: unknown) => string | null
+  } {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const source = readFileSync(resolve(here, '../extension/src/content.ts'), 'utf8')
+    const names = [
+      'isBareOriginUrl',
+      'hostFamily',
+      'hostIs',
+      'isSpaVideoHost',
+      'isVideoPageUrl',
+      'sameSiteFamily',
+      'resolveVideoPageUrl'
+    ]
+    const code = names.map((n) => stripTypeScriptTypes(extractFunctionSource(source, n))).join('\n')
+    const context = vm.createContext({ URL })
+    vm.runInContext(code, context)
+    return context as unknown as {
+      isBareOriginUrl: (u: string) => boolean
+      isVideoPageUrl: (u: string) => boolean
+      resolveVideoPageUrl: (c: unknown) => string | null
+    }
+  }
+
+  function loadBackgroundResolution(): {
+    isBareOrigin: (u: string) => boolean
+    pickSniffedMediaUrl: (r: unknown) => string | null
+  } {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const source = readFileSync(resolve(here, '../extension/src/background.ts'), 'utf8')
+    const code = ['isSupportedUrl', 'isBareOrigin', 'pickSniffedMediaUrl']
+      .map((n) => stripTypeScriptTypes(extractFunctionSource(source, n)))
+      .join('\n')
+    const context = vm.createContext({ URL })
+    vm.runInContext(code, context)
+    return context as unknown as {
+      isBareOrigin: (u: string) => boolean
+      pickSniffedMediaUrl: (r: unknown) => string | null
+    }
+  }
+
+  it('content.ts resolution copies match lib.ts', () => {
+    const c = loadContentHelpers()
+    const urls = [
+      'https://www.facebook.com/',
+      'https://www.facebook.com/reel/1',
+      'https://www.facebook.com/watch?v=2',
+      'https://www.instagram.com/reel/Cx/',
+      'https://www.youtube.com/shorts/abc',
+      'https://www.tiktok.com/@u/video/123',
+      'https://x.com/u/status/123',
+      'https://example.com/page',
+      'https://example.com/'
+    ]
+    for (const u of urls) {
+      assert.equal(c.isBareOriginUrl(u), isBareOriginUrl(u), u)
+      assert.equal(c.isVideoPageUrl(u), isVideoPageUrl(u), u)
+    }
+    const cases: unknown[] = [
+      { pageUrl: 'https://www.facebook.com/', anchorHrefs: ['https://www.facebook.com/reel/9'] },
+      { pageUrl: 'https://www.facebook.com/' },
+      { pageUrl: 'https://example.com/story' },
+      { pageUrl: 'https://www.facebook.com/', dataVideoId: '123' }
+    ]
+    for (const input of cases) {
+      assert.equal(
+        c.resolveVideoPageUrl(input),
+        resolveVideoPageUrl(input as never),
+        JSON.stringify(input)
+      )
+    }
+  })
+
+  it('background.ts sniff/bare-origin copies match lib.ts', () => {
+    const b = loadBackgroundResolution()
+    assert.equal(b.isBareOrigin('https://www.facebook.com/'), true)
+    assert.equal(b.isBareOrigin('https://www.facebook.com/reel/1'), false)
+    const res = [
+      { url: 'https://cdn.example.com/movie.mp4', kind: 'video', lastSeenAt: 5 },
+      { url: 'https://cdn.example.com/manifest.mpd', kind: 'dash', lastSeenAt: 1 }
+    ]
+    assert.equal(b.pickSniffedMediaUrl(res), pickSniffedMediaUrl(res))
   })
 })
 

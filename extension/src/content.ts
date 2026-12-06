@@ -35,8 +35,15 @@
  * key means "never synced yet" and is treated as ON.
  *
  * MV3 content scripts cannot import ES modules, so the pure helpers
- * (pickVideoDownloadUrl / isDownloadableVideo) are duplicated here
- * from lib.ts — lib.ts is the source of truth, keep them in sync.
+ * (pickVideoDownloadUrl / isDownloadableVideo / the URL-resolution
+ * chain) are duplicated here from lib.ts — lib.ts is the source of
+ * truth, keep them in sync (tests/extension-lib.test.ts drift-guards
+ * the copies).
+ *
+ * One click must land the CORRECT media URL in the app: blob/MSE
+ * videos resolve through resolveClickUrl (media src → media page URL
+ * from the DOM → sniffed manifest/media), and a bare origin
+ * (facebook.com/ and friends) is never sent.
  * chrome.* types come from ./chrome.d.ts (included via tsconfig).
  */
 
@@ -73,11 +80,212 @@ function isRealMediaUrl(url: string): boolean {
   }
 }
 
-function pickVideoDownloadUrl(srcs: (string | null | undefined)[], pageUrl: string): string {
+function isBareOriginUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return (u.pathname === '' || u.pathname === '/') && u.search === ''
+  } catch {
+    return false
+  }
+}
+
+function hostFamily(hostname: string): string {
+  return hostname.replace(/^(www|m|web|mobile|music)\./, '')
+}
+
+function hostIs(hostname: string, domain: string): boolean {
+  return hostname === domain || hostname.endsWith('.' + domain)
+}
+
+function isSpaVideoHost(url: string): boolean {
+  try {
+    const h = new URL(url).hostname
+    return (
+      hostIs(h, 'facebook.com') ||
+      hostIs(h, 'fb.watch') ||
+      hostIs(h, 'instagram.com') ||
+      hostIs(h, 'youtube.com') ||
+      hostIs(h, 'youtu.be') ||
+      hostIs(h, 'tiktok.com') ||
+      hostIs(h, 'x.com') ||
+      hostIs(h, 'twitter.com') ||
+      hostIs(h, 'reddit.com') ||
+      hostIs(h, 'vimeo.com') ||
+      hostIs(h, 'dailymotion.com') ||
+      hostIs(h, 'dai.ly') ||
+      hostIs(h, 'twitch.tv')
+    )
+  } catch {
+    return false
+  }
+}
+
+function isVideoPageUrl(url: string): boolean {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return false
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+  if (isBareOriginUrl(url)) return false
+  const h = u.hostname
+  const path = u.pathname
+  if (hostIs(h, 'fb.watch')) return path.length > 1
+  if (hostIs(h, 'facebook.com')) {
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
+    if (/^\/watch\/(live|v)\//.test(path)) return true
+    if (/^\/reel\/[^/]+/.test(path)) return true
+    if (/\/videos\/\d+/.test(path)) return true
+    if (/^\/share\/(r|v)\//.test(path)) return true
+    return false
+  }
+  if (hostIs(h, 'instagram.com')) return /^\/(reel|reels|p|tv)\/[^/]+/.test(path)
+  if (hostIs(h, 'youtu.be')) return path.length > 1
+  if (hostIs(h, 'youtube.com')) {
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
+    if (/^\/(shorts|live)\/[^/]+/.test(path)) return true
+    return false
+  }
+  if (hostIs(h, 'tiktok.com')) {
+    if (/\/video\/\d+/.test(path)) return true
+    if (/^\/@[^/]+\/(video|photo)\/\d+/.test(path)) return true
+    if (/^\/(v|t)\//.test(path)) return true
+    return false
+  }
+  if (hostIs(h, 'x.com') || hostIs(h, 'twitter.com')) return /\/status\/\d+/.test(path)
+  if (hostIs(h, 'reddit.com')) return /\/comments\/[a-z0-9]+/.test(path)
+  if (hostIs(h, 'vimeo.com')) return /^\/\d+/.test(path) || /\/video\/\d+/.test(path)
+  if (hostIs(h, 'dai.ly')) return path.length > 1
+  if (hostIs(h, 'dailymotion.com')) return /^\/video\/[^/]+/.test(path)
+  if (hostIs(h, 'twitch.tv')) {
+    if (/^\/videos\/\d+/.test(path)) return true
+    if (/\/clip\//.test(path)) return true
+    if (h.startsWith('clips.') && path.length > 1) return true
+    return false
+  }
+  return path.length > 1 || u.search !== ''
+}
+
+function sameSiteFamily(a: string, b: string): boolean {
+  try {
+    return hostFamily(new URL(a).hostname) === hostFamily(new URL(b).hostname)
+  } catch {
+    return false
+  }
+}
+
+interface VideoPageCandidates {
+  pageUrl: string
+  anchorHrefs?: (string | null | undefined)[]
+  ogUrl?: string | null
+  canonicalUrl?: string | null
+  dataVideoId?: string | null
+}
+
+function resolveVideoPageUrl(c: VideoPageCandidates): string | null {
+  const page = c.pageUrl
+  const spa = isSpaVideoHost(page)
+  if (spa && isVideoPageUrl(page)) return page
+  for (const href of c.anchorHrefs ?? []) {
+    if (href && isVideoPageUrl(href) && sameSiteFamily(href, page)) return href
+  }
+  for (const meta of [c.ogUrl, c.canonicalUrl]) {
+    if (meta && isVideoPageUrl(meta) && sameSiteFamily(meta, page)) return meta
+  }
+  if (c.dataVideoId && /^\d+$/.test(c.dataVideoId)) {
+    try {
+      if (hostIs(new URL(page).hostname, 'facebook.com')) {
+        return `https://www.facebook.com/watch?v=${c.dataVideoId}`
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (!spa && !isBareOriginUrl(page)) {
+    try {
+      const u = new URL(page)
+      if (u.protocol === 'http:' || u.protocol === 'https:') return page
+    } catch {
+      // fall through
+    }
+  }
+  return null
+}
+
+function pickVideoDownloadUrl(srcs: (string | null | undefined)[], pageUrl: string): string | null {
   for (const src of srcs) {
     if (src && isRealMediaUrl(src)) return src
   }
-  return pageUrl
+  return resolveVideoPageUrl({ pageUrl })
+}
+
+/**
+ * Anchor hrefs around the clicked video, nearest first: the wrapping
+ * link, then each ancestor's subtree in turn. On SPA feeds the video
+ * card's own permalink is the closest matching anchor, so the clicked
+ * video resolves — not the first video on the page.
+ */
+function collectAnchorHrefs(video: HTMLVideoElement): string[] {
+  const out: string[] = []
+  const wrap = video.closest('a[href]') as HTMLAnchorElement | null
+  if (wrap?.href) out.push(wrap.href)
+  let el: Element | null = video
+  for (let depth = 0; depth < 12 && el; depth++) {
+    for (const a of el.querySelectorAll('a[href]')) {
+      const href = (a as HTMLAnchorElement).href
+      if (href && isVideoPageUrl(href) && !out.includes(href)) out.push(href)
+      if (out.length >= 24) return out
+    }
+    el = el.parentElement
+  }
+  return out
+}
+
+function metaContent(selector: string): string | null {
+  const el = document.querySelector(selector)
+  const v = el?.getAttribute('content') ?? el?.getAttribute('href')
+  return v && v.trim() !== '' ? v : null
+}
+
+function findDataVideoId(video: HTMLVideoElement): string | null {
+  const own = video.getAttribute('data-video-id')
+  if (own) return own
+  return video.closest('[data-video-id]')?.getAttribute('data-video-id') ?? null
+}
+
+/**
+ * One-click resolution chain: real media src → resolved media page
+ * URL (page/anchors/og/canonical/data-video-id) → the tab's sniffed
+ * manifest/media URL from the background worker → null (the caller
+ * shows the no-link state; a bare origin is never sent).
+ */
+async function resolveClickUrl(video: HTMLVideoElement): Promise<string | null> {
+  const srcs: (string | null | undefined)[] = [video.currentSrc, video.src]
+  for (const source of video.querySelectorAll('source')) {
+    srcs.push(source.src)
+  }
+  // Real media src, or a page URL that already points at the video.
+  const picked = pickVideoDownloadUrl(srcs, location.href)
+  if (picked) return picked
+  // SPA root / feed: resolve the clicked video's permalink from the DOM.
+  const resolved = resolveVideoPageUrl({
+    pageUrl: location.href,
+    anchorHrefs: collectAnchorHrefs(video),
+    ogUrl: metaContent('meta[property="og:url"]'),
+    canonicalUrl: metaContent('link[rel="canonical"]'),
+    dataVideoId: findDataVideoId(video)
+  })
+  if (resolved) return resolved
+  try {
+    const r = (await chrome.runtime.sendMessage({ type: 'dovira-resolve-sniffed' })) as
+      { ok?: boolean; url?: string } | undefined
+    if (r?.ok && typeof r.url === 'string' && r.url !== '') return r.url
+  } catch {
+    // Background unreachable — fall through to the no-link state.
+  }
+  return null
 }
 
 function isDownloadableVideo(video: HTMLVideoElement): boolean {
@@ -143,42 +351,50 @@ function onButtonClick(): void {
     return
   }
   const video = currentVideo
-  const srcs: (string | null | undefined)[] = [video.currentSrc, video.src]
-  for (const source of video.querySelectorAll('source')) {
-    srcs.push(source.src)
-  }
-  const url = pickVideoDownloadUrl(srcs, location.href)
   setButtonState('Sending…', true)
-  void chrome.runtime
-    .sendMessage({ type: 'dovira-download', url, referer: location.href, direct: false })
-    .then((response) => {
-      const r = response as { ok?: boolean; error?: string; direct?: boolean } | undefined
-      if (r?.ok) {
-        // Dialog flow: the app opened the Add dialog — the download
-        // starts when the user confirms there (r.direct is never true
-        // for the floating button now).
-        setButtonState(r?.direct ? 'Downloading' : 'Sent to DOVIRA', true)
-      } else if (r?.error === 'unauthorized') {
-        needsPair = true
-        setButtonState('Pair DOVIRA', false)
-        return // stays until clicked (opens Options) or the mouse moves on
-      } else if (r?.error === 'app-not-running') {
-        setButtonState('App not running', true)
-      } else if (r?.error === 'duplicate') {
-        // The file is already on disk (the app's duplicate guard said
-        // so) — honest feedback, not a failure.
-        setButtonState('Already downloaded', true)
-      } else {
+  void resolveClickUrl(video).then((url) => {
+    if (!url) {
+      // Nothing resolved (SPA root with no permalink in the DOM and
+      // no sniffed media): say so here instead of sending the app a
+      // bare origin it can only reject.
+      setButtonState('No link found', true)
+      if (feedbackTimer !== undefined) clearTimeout(feedbackTimer)
+      feedbackTimer = setTimeout(showDefault, FEEDBACK_MS)
+      return
+    }
+    void chrome.runtime
+      .sendMessage({ type: 'dovira-download', url, referer: location.href, direct: false })
+      .then((response) => {
+        const r = response as { ok?: boolean; error?: string; direct?: boolean } | undefined
+        if (r?.ok) {
+          // Dialog flow: the app opened the Add dialog — the download
+          // starts when the user confirms there (r.direct is never true
+          // for the floating button now).
+          setButtonState(r?.direct ? 'Downloading' : 'Sent to DOVIRA', true)
+        } else if (r?.error === 'unauthorized') {
+          needsPair = true
+          setButtonState('Pair DOVIRA', false)
+          return // stays until clicked (opens Options) or the mouse moves on
+        } else if (r?.error === 'app-not-running') {
+          setButtonState('App not running', true)
+        } else if (r?.error === 'no-video-link') {
+          setButtonState('No link found', true)
+        } else if (r?.error === 'duplicate') {
+          // The file is already on disk (the app's duplicate guard said
+          // so) — honest feedback, not a failure.
+          setButtonState('Already downloaded', true)
+        } else {
+          setButtonState('Failed — try again', true)
+        }
+        if (feedbackTimer !== undefined) clearTimeout(feedbackTimer)
+        feedbackTimer = setTimeout(showDefault, FEEDBACK_MS)
+      })
+      .catch(() => {
         setButtonState('Failed — try again', true)
-      }
-      if (feedbackTimer !== undefined) clearTimeout(feedbackTimer)
-      feedbackTimer = setTimeout(showDefault, FEEDBACK_MS)
-    })
-    .catch(() => {
-      setButtonState('Failed — try again', true)
-      if (feedbackTimer !== undefined) clearTimeout(feedbackTimer)
-      feedbackTimer = setTimeout(showDefault, FEEDBACK_MS)
-    })
+        if (feedbackTimer !== undefined) clearTimeout(feedbackTimer)
+        feedbackTimer = setTimeout(showDefault, FEEDBACK_MS)
+      })
+  })
 }
 
 /** Right/top offsets avoid measuring the button's width. */

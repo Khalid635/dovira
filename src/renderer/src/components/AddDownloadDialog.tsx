@@ -62,6 +62,8 @@ function errorKey(code: string | null): string {
       return 'error.not-found'
     case 'invalid-url':
       return 'error.invalid-url'
+    case 'bare-origin':
+      return 'error.bareOrigin'
     case 'no-space':
       return 'error.no-space'
     case 'engine-missing':
@@ -1657,7 +1659,10 @@ export default function AddDownloadDialog(): React.JSX.Element {
                 )}
                 {/* v2.0: find the clip by what was said (Study mode only). */}
                 {settings?.studyModeEnabled && dialogInfo && !thumbnailOnly && !recordLive && (
-                  <div className="mt-2 rounded border border-[var(--border)] p-2" data-testid="dialog-study-clip">
+                  <div
+                    className="mt-2 rounded border border-[var(--border)] p-2"
+                    data-testid="dialog-study-clip"
+                  >
                     <div className="text-[12px] font-medium">{t('dialog.studyFindMoment')}</div>
                     <div className="mt-1 flex gap-2">
                       <input

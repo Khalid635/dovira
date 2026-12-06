@@ -158,6 +158,19 @@ describe('ytdlp pure helpers', () => {
     assert.equal(mapYtDlpError('some weird failure'), 'unknown')
   })
 
+  it('fetchInfo rejects a bare origin with the bare-origin code (no spawn)', async () => {
+    const { YtDlpManager } = await import('../src/main/engines/ytdlp.ts')
+    const engine = new YtDlpManager('yt-dlp-does-not-exist.exe', '.', null)
+    await assert.rejects(
+      engine.fetchInfo('https://www.facebook.com/'),
+      (err: unknown) => (err as { code?: string }).code === 'bare-origin'
+    )
+    await assert.rejects(
+      engine.fetchInfo('https://www.youtube.com'),
+      (err: unknown) => (err as { code?: string }).code === 'bare-origin'
+    )
+  })
+
   it('mapYtDlpError v1.6: 404 is not login-required; webpage failures are network', async () => {
     const { mapYtDlpError } = await import('../src/main/engines/ytdlp.ts')
     // The carried bug: "webpage"/"message" contain "age" and the old

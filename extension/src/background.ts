@@ -47,6 +47,34 @@ function isSupportedUrl(url: string): boolean {
 }
 
 /** chrome.cookies.Cookie[] → Netscape cookies.txt text (yt-dlp's --cookies format). */
+/**
+ * Bare origin (scheme + host, no path/query) — a site's homepage,
+ * never a video link. Copy of lib.ts isBareOriginUrl (renamed here:
+ * background and content compile as classic scripts in one program,
+ * so the copies must not share a global name).
+ */
+function isBareOrigin(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return (u.pathname === '' || u.pathname === '/') && u.search === ''
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Best sniffed media URL for the takeover fallback: adaptive
+ * manifests first, then plain video files, most recently seen within
+ * each rank. Copy of lib.ts (source of truth there).
+ */
+function pickSniffedMediaUrl(resources: SniffedResource[]): string | null {
+  const rank = (k: string): number => (k === 'hls' || k === 'dash' ? 0 : k === 'video' ? 1 : 2)
+  const usable = resources.filter((r) => rank(r.kind) < 2 && isSupportedUrl(r.url))
+  usable.sort((a, b) => rank(a.kind) - rank(b.kind) || (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0))
+  return usable[0]?.url ?? null
+}
+
 function formatNetscapeCookies(cookies: ChromeCookie[]): string {
   const lines = ['# Netscape HTTP Cookie File', '# DOVIRA extension — per-link cookies']
   for (const c of cookies) {
@@ -279,6 +307,33 @@ chrome.contextMenus?.onClicked.addListener((info) => {
 // Messages from the content script (floating button) and the popup.
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const msg = message as { type?: string; url?: string; referer?: string; direct?: boolean }
+  if (msg.type === 'dovira-resolve-sniffed') {
+    // Takeover fallback: the content script could not resolve a media
+    // page URL from the DOM (SPA root, no permalink), so hand back the
+    // best media/manifest URL sniffed for the sender's tab.
+    const tabId = (_sender as { tab?: { id?: number } }).tab?.id
+    void (async () => {
+      try {
+        const resources = typeof tabId === 'number' ? await loadSniffed(tabId) : []
+        const url = pickSniffedMediaUrl(resources)
+        sendResponse(url ? { ok: true, url } : { ok: false })
+      } catch {
+        sendResponse({ ok: false })
+      }
+    })()
+    return true // async response
+  }
+  if (
+    msg.type === 'dovira-download' &&
+    typeof msg.url === 'string' &&
+    isSupportedUrl(msg.url) &&
+    isBareOrigin(msg.url)
+  ) {
+    // Belt and braces: a bare origin can only fail in the app
+    // ("Unsupported URL") — answer with the no-link state instead.
+    sendResponse({ ok: false, error: 'no-video-link' })
+    return
+  }
   if (msg.type === 'dovira-download' && typeof msg.url === 'string' && isSupportedUrl(msg.url)) {
     // Every sender uses the dialog flow now — the floating button
     // used to send direct: true (removed 2026-11-24: no quality /
@@ -368,7 +423,6 @@ chrome.downloads?.onCreated.addListener((item) => {
   })()
 })
 
-
 // --- v1.7: media sniffing -------------------------------------------
 // Observe media responses per tab (webRequest, non-blocking) so the
 // popup can list downloadable video/audio/HLS/DASH/images. Local-only:
@@ -392,7 +446,19 @@ const MAX_SNIFFED_PER_TAB = 100
 const sniffedByTab = new Map<number, SniffedResource[]>()
 let sniffingEnabled = true
 
-const SNIFF_VIDEO = new Set(['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'flv', 'wmv', '3gp', 'mpg', 'mpeg'])
+const SNIFF_VIDEO = new Set([
+  'mp4',
+  'm4v',
+  'webm',
+  'mov',
+  'mkv',
+  'avi',
+  'flv',
+  'wmv',
+  '3gp',
+  'mpg',
+  'mpeg'
+])
 const SNIFF_AUDIO = new Set(['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac'])
 const SNIFF_IMAGE = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'bmp'])
 const SNIFF_SUB = new Set(['vtt', 'srt', 'ass', 'ttml'])

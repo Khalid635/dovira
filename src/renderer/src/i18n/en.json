@@ -271,6 +271,7 @@
   "error.httpPermanent": "The server refused this request for good.",
   "error.infoTimeout": "Fetching video info timed out.",
   "error.invalid-url": "That doesn't look like a valid link.",
+  "error.bareOrigin": "This looks like the site's homepage, not a video link — open the video and copy its link.",
   "error.loginRequired": "This video needs a login. Turn on cookies in Settings > Browser & Cookies.",
   "error.nameConflict": "Waiting — a file with this name already exists.",
   "error.network": "Internet problem — retrying.",

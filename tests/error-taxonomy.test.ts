@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import {
   classifyDownloadError,
   httpStatusFromMessage,
+  isBareOriginUrl,
   TAXONOMY_CODES
 } from '../src/main/util/errorTaxonomy.ts'
 import { ACTION_BY_CODE, errorAction } from '../src/renderer/src/util/errorActions.ts'
@@ -113,6 +114,24 @@ describe('error taxonomy (v1.6)', () => {
   it('keeps the raw message for the drawer details', () => {
     const raw = 'ERROR: HTTP Error 404: Not Found'
     assert.equal(classifyDownloadError({ raw }).raw, raw)
+  })
+
+  it('bare-origin: a site homepage classifies as unsupported/check-link, permanent', () => {
+    const r = classifyDownloadError({ raw: 'site homepage', codeOverride: 'bare-origin' })
+    assert.equal(r.code, 'bare-origin')
+    assert.equal(r.category, 'unsupported')
+    assert.equal(r.action, 'check-link')
+    assert.equal(r.permanent, true)
+  })
+
+  it('isBareOriginUrl: origins yes, video pages no', () => {
+    assert.equal(isBareOriginUrl('https://www.facebook.com/'), true)
+    assert.equal(isBareOriginUrl('https://www.youtube.com'), true)
+    assert.equal(isBareOriginUrl('https://example.com/'), true)
+    assert.equal(isBareOriginUrl('https://www.facebook.com/watch?v=1'), false)
+    assert.equal(isBareOriginUrl('https://example.com/?v=1'), false)
+    assert.equal(isBareOriginUrl('magnet:?xt=urn:btih:abc'), false)
+    assert.equal(isBareOriginUrl('not a url'), false)
   })
 
   it('renderer parity: every taxonomy code has an action + message', () => {

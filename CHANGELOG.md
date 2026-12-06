@@ -16,9 +16,13 @@ detection, and RPC + CLI automation (1.8); a LAN hostel cache so a file a
 friend on the same Wi-Fi already has never touches your data balance
 (1.9); and an optional Study pack — course downloads, Bangla subtitles,
 transcript clip search, notes and Anki export — that stays completely
-invisible until you turn it on (2.0). 638 automated tests guard the
+invisible until you turn it on (2.0). 656 automated tests guard the
 release. The detailed notes for each round follow below.
 
+
+### Fixed
+
+- Extension one-click takeover now resolves the real media link on every site. On Facebook (and other SPA feeds: Instagram, YouTube Shorts, TikTok, X, Reddit, Vimeo, Dailymotion, Twitch) the floating Download button used to send the site's homepage URL when the address bar sat at the feed root, and the app rejected it with "Unsupported URL". The button now finds the clicked video's permalink in the page (nearest matching link, og:url/canonical, Facebook video id), falls back to the media stream the extension already sniffed for that tab, and only then gives up with an honest "No link found" on the button — a bare homepage URL is never sent. If a homepage link does reach the app, it now says so plainly ("This looks like the site's homepage, not a video link") in English and Bangla instead of the cryptic engine error.
 
 ### Added
 

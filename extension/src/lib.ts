@@ -121,16 +121,200 @@ function isRealMediaUrl(url: string): boolean {
 }
 
 /**
+ * A bare origin — scheme + host with no path or query
+ * ("https://www.facebook.com/"). It is a site's homepage, never a
+ * video link: sending one to the app can only fail ("Unsupported
+ * URL"), so the takeover must resolve a real media URL or send
+ * nothing. Found live 2026-12-06: on Facebook the SPA keeps the
+ * address bar at the origin while a reel plays in an overlay, and
+ * the old page-URL fallback sent exactly that.
+ */
+export function isBareOriginUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return (u.pathname === '' || u.pathname === '/') && u.search === ''
+  } catch {
+    return false
+  }
+}
+
+/** Host with the usual SPA subdomains stripped, for family matching. */
+export function hostFamily(hostname: string): string {
+  return hostname.replace(/^(www|m|web|mobile|music)\./, '')
+}
+
+function hostIs(hostname: string, domain: string): boolean {
+  return hostname === domain || hostname.endsWith('.' + domain)
+}
+
+/**
+ * Hosts whose pages are SPAs: the address bar often shows the feed /
+ * timeline root while a video plays, so only a URL matching the
+ * site's video pattern counts as a video page there.
+ */
+export function isSpaVideoHost(url: string): boolean {
+  try {
+    const h = new URL(url).hostname
+    return (
+      hostIs(h, 'facebook.com') ||
+      hostIs(h, 'fb.watch') ||
+      hostIs(h, 'instagram.com') ||
+      hostIs(h, 'youtube.com') ||
+      hostIs(h, 'youtu.be') ||
+      hostIs(h, 'tiktok.com') ||
+      hostIs(h, 'x.com') ||
+      hostIs(h, 'twitter.com') ||
+      hostIs(h, 'reddit.com') ||
+      hostIs(h, 'vimeo.com') ||
+      hostIs(h, 'dailymotion.com') ||
+      hostIs(h, 'dai.ly') ||
+      hostIs(h, 'twitch.tv')
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Does this URL point at a watchable media page (not a feed, profile,
+ * or homepage)? Known SPA hosts must match their video patterns;
+ * any other host counts when the URL goes past the bare origin.
+ */
+export function isVideoPageUrl(url: string): boolean {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return false
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+  if (isBareOriginUrl(url)) return false
+  const h = u.hostname
+  const path = u.pathname
+  if (hostIs(h, 'fb.watch')) return path.length > 1
+  if (hostIs(h, 'facebook.com')) {
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
+    if (/^\/watch\/(live|v)\//.test(path)) return true
+    if (/^\/reel\/[^/]+/.test(path)) return true
+    if (/\/videos\/\d+/.test(path)) return true
+    if (/^\/share\/(r|v)\//.test(path)) return true
+    return false
+  }
+  if (hostIs(h, 'instagram.com')) return /^\/(reel|reels|p|tv)\/[^/]+/.test(path)
+  if (hostIs(h, 'youtu.be')) return path.length > 1
+  if (hostIs(h, 'youtube.com')) {
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
+    if (/^\/(shorts|live)\/[^/]+/.test(path)) return true
+    return false
+  }
+  if (hostIs(h, 'tiktok.com')) {
+    if (/\/video\/\d+/.test(path)) return true
+    if (/^\/@[^/]+\/(video|photo)\/\d+/.test(path)) return true
+    if (/^\/(v|t)\//.test(path)) return true
+    return false
+  }
+  if (hostIs(h, 'x.com') || hostIs(h, 'twitter.com')) return /\/status\/\d+/.test(path)
+  if (hostIs(h, 'reddit.com')) return /\/comments\/[a-z0-9]+/.test(path)
+  if (hostIs(h, 'vimeo.com')) return /^\/\d+/.test(path) || /\/video\/\d+/.test(path)
+  if (hostIs(h, 'dai.ly')) return path.length > 1
+  if (hostIs(h, 'dailymotion.com')) return /^\/video\/[^/]+/.test(path)
+  if (hostIs(h, 'twitch.tv')) {
+    if (/^\/videos\/\d+/.test(path)) return true
+    if (/\/clip\//.test(path)) return true
+    if (h.startsWith('clips.') && path.length > 1) return true
+    return false
+  }
+  // Generic page: anything past the bare origin can be a media page.
+  return path.length > 1 || u.search !== ''
+}
+
+export interface VideoPageCandidates {
+  pageUrl: string
+  /** Anchor hrefs near the clicked video, nearest first. */
+  anchorHrefs?: (string | null | undefined)[]
+  ogUrl?: string | null
+  canonicalUrl?: string | null
+  /** Facebook data-video-id found on/near the video element. */
+  dataVideoId?: string | null
+}
+
+function sameSiteFamily(a: string, b: string): boolean {
+  try {
+    return hostFamily(new URL(a).hostname) === hostFamily(new URL(b).hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve the canonical media page URL for a clicked video. Order:
+ * the page URL itself when it already points at the video (SPA hosts
+ * must match their video pattern), then the nearest same-site anchor
+ * that matches a video pattern, then og:url / canonical, then a
+ * Facebook data-video-id. On generic sites the page URL is trusted
+ * whenever it goes past the bare origin. Returns null when nothing
+ * resolves — the caller must not send a bare origin instead.
+ */
+export function resolveVideoPageUrl(c: VideoPageCandidates): string | null {
+  const page = c.pageUrl
+  const spa = isSpaVideoHost(page)
+  if (spa && isVideoPageUrl(page)) return page
+  for (const href of c.anchorHrefs ?? []) {
+    if (href && isVideoPageUrl(href) && sameSiteFamily(href, page)) return href
+  }
+  for (const meta of [c.ogUrl, c.canonicalUrl]) {
+    if (meta && isVideoPageUrl(meta) && sameSiteFamily(meta, page)) return meta
+  }
+  if (c.dataVideoId && /^\d+$/.test(c.dataVideoId)) {
+    try {
+      if (hostIs(new URL(page).hostname, 'facebook.com')) {
+        return `https://www.facebook.com/watch?v=${c.dataVideoId}`
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (!spa && !isBareOriginUrl(page) && isSupportedUrl(page)) return page
+  return null
+}
+
+export interface SniffedLike {
+  url: string
+  kind: string
+  lastSeenAt?: number
+}
+
+/**
+ * Best sniffed media URL for the takeover fallback: adaptive
+ * manifests (HLS/DASH) first, then plain video files, most recently
+ * seen within each rank. Segments, audio, images, and subtitles are
+ * never picked — a manifest or a whole file is what the app can use.
+ */
+export function pickSniffedMediaUrl(resources: SniffedLike[]): string | null {
+  const rank = (k: string): number => (k === 'hls' || k === 'dash' ? 0 : k === 'video' ? 1 : 2)
+  const usable = resources.filter((r) => rank(r.kind) < 2 && isSupportedUrl(r.url))
+  usable.sort((a, b) => rank(a.kind) - rank(b.kind) || (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0))
+  return usable[0]?.url ?? null
+}
+
+/**
  * Which URL to send for a hovered video. A real http(s) media URL
  * (direct <video src> or <source>) goes as-is; anything else — blob:
- * URLs on YouTube etc., data: URLs, no src at all — falls back to the
- * PAGE URL, which yt-dlp resolves.
+ * URLs on YouTube etc., data: URLs, no src at all — resolves the
+ * media PAGE URL, which yt-dlp resolves. Returns null when the page
+ * URL cannot be trusted as a video link (bare origin, SPA feed
+ * root): the caller then tries DOM/sniff resolution and finally
+ * shows its no-link state instead of sending a doomed URL.
  */
-export function pickVideoDownloadUrl(srcs: (string | null | undefined)[], pageUrl: string): string {
+export function pickVideoDownloadUrl(
+  srcs: (string | null | undefined)[],
+  pageUrl: string
+): string | null {
   for (const src of srcs) {
     if (src && isRealMediaUrl(src)) return src
   }
-  return pageUrl
+  return resolveVideoPageUrl({ pageUrl })
 }
 
 /**
@@ -147,7 +331,6 @@ export function isDownloadableVideo(input: {
   if (Number.isFinite(input.duration) && input.duration < MIN_VIDEO_DURATION_SECONDS) return false
   return true
 }
-
 
 // --- v1.7: media sniffing core --------------------------------------
 // Pure classification/grouping for resources the background worker
@@ -177,7 +360,19 @@ export interface DisplayResource extends SniffedResource {
 /** Per-tab cap — a long-lived tab must not grow the list forever. */
 export const MAX_SNIFFED_PER_TAB = 100
 
-const VIDEO_EXTS = new Set(['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'flv', 'wmv', '3gp', 'mpg', 'mpeg'])
+const VIDEO_EXTS = new Set([
+  'mp4',
+  'm4v',
+  'webm',
+  'mov',
+  'mkv',
+  'avi',
+  'flv',
+  'wmv',
+  '3gp',
+  'mpg',
+  'mpeg'
+])
 const AUDIO_EXTS = new Set(['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac'])
 const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'bmp'])
 const SUBTITLE_EXTS = new Set(['vtt', 'srt', 'ass', 'ttml'])
@@ -242,13 +437,15 @@ export function extractResolution(url: string): string | null {
  * list (manifests and direct media outrank segments and images when
  * evicting). Pure — returns a new array.
  */
-export function addSniffed(
-  list: SniffedResource[],
-  next: SniffedResource
-): SniffedResource[] {
+export function addSniffed(list: SniffedResource[], next: SniffedResource): SniffedResource[] {
   const out = list.map((r) =>
     r.url === next.url
-      ? { ...r, lastSeenAt: next.lastSeenAt, size: r.size ?? next.size, contentType: r.contentType ?? next.contentType }
+      ? {
+          ...r,
+          lastSeenAt: next.lastSeenAt,
+          size: r.size ?? next.size,
+          contentType: r.contentType ?? next.contentType
+        }
       : r
   )
   if (!out.some((r) => r.url === next.url)) out.push(next)

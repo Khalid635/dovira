@@ -14,6 +14,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path'
 import { logMain } from '../logger.ts'
 import { isValidNetscapeCookiesFile } from '../util/fetchInfoCache.ts'
 import { parseMediaItems, type YtDlpMediaItem } from '../util/mediaItems.ts'
+import { isBareOriginUrl } from '../util/errorTaxonomy.ts'
 
 export type { YtDlpMediaItem } from '../util/mediaItems.ts'
 
@@ -830,6 +831,12 @@ export class YtDlpManager {
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new YtDlpError('unsupported-url', 'not http(s)')
+    }
+    if (isBareOriginUrl(url.trim())) {
+      // A site's homepage, not a video link (the extension takeover
+      // used to send facebook.com/ from SPA feeds) — clearer than
+      // yt-dlp's "Unsupported URL".
+      throw new YtDlpError('bare-origin', 'site homepage, not a video link')
     }
     // Phase 7: fetchInfo timing — the user reported a 10s fetch (normal
     // 3–5s). Log how long the yt-dlp call itself took so cold-start vs

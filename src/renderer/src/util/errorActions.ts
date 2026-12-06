@@ -33,6 +33,7 @@ export const ACTION_BY_CODE: Record<string, ErrorAction> = {
   unsupported: 'check-link',
   'unsupported-url': 'check-link',
   'invalid-url': 'check-link',
+  'bare-origin': 'check-link',
   'no-space': 'free-space',
   permission: 'check-folder',
   'name-conflict': 'rename',
