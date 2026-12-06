@@ -49,7 +49,9 @@ cd "$SRC_DIR"
 echo "Downloading aria2 $ARIA2_VERSION source..."
 curl -fsSL -o "aria2-$ARIA2_VERSION.tar.bz2" \
   "https://github.com/aria2/aria2/releases/download/release-$ARIA2_VERSION/aria2-$ARIA2_VERSION.tar.bz2"
-tar -xjf "aria2-$ARIA2_VERSION.tar.bz2"
+# --no-same-owner: the tarball carries uid 1000; non-root extraction
+# without it makes tar exit non-zero on ownership.
+tar -xjf "aria2-$ARIA2_VERSION.tar.bz2" --no-same-owner
 cd "aria2-$ARIA2_VERSION"
 
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
@@ -72,16 +74,30 @@ else
   sudo apt-get update -qq
   # gettext provides autopoint, which autoreconf -i needs — the ubuntu
   # runner has no autopoint (CI run 44984348473 failed on exactly that).
+  # libssh2 and libc-ares are deliberately NOT installed/linked: DOVIRA
+  # never uses SFTP or async DNS, and neither library is part of a base
+  # desktop install — a binary linked against them dies with
+  # "libssh2.so.1: cannot open shared object file" on clean machines
+  # (verified 2026-12-06 in the Linux smoke test). The remaining deps
+  # (libxml2, sqlite3, OpenSSL 3, zlib, expat) ship with every
+  # mainstream distro's base system.
   sudo apt-get install -y -qq autoconf automake libtool pkg-config gettext \
-    libxml2-dev libsqlite3-dev libssl-dev zlib1g-dev libssh2-1-dev \
-    libexpat1-dev libc-ares-dev
+    libxml2-dev libsqlite3-dev libssl-dev zlib1g-dev libexpat1-dev
   autoreconf -i
   ./configure --disable-nls --with-openssl --without-gnutls \
-    --with-libxml2 --with-sqlite3 --with-libssh2 --with-libexpat \
-    --with-libcares --with-zlib
+    --with-libxml2 --with-sqlite3 --without-libssh2 --with-libexpat \
+    --without-libcares --with-zlib
   make -j"$JOBS"
   cp -f src/aria2c "$BIN"
   chmod 755 "$BIN"
+  # Portability gate: the shipped binary must not depend on libraries
+  # outside a base desktop install, and every dependency must resolve.
+  if ldd "$BIN" | grep -qE "libssh2|libcares|not found"; then
+    echo "ERROR: aria2c links non-portable libraries:" >&2
+    ldd "$BIN" >&2
+    rm -f "$BIN"
+    exit 1
+  fi
 fi
 
 # Version gate (both platforms).
@@ -185,7 +201,11 @@ else
     rm -f "$BIN"
     exit 1
   fi
-  # Real download test: Node 24.22.1 Windows zip, exact known size.
+  # Real download test: Node 24.22.1 Windows zip, verified against
+  # Node's published SHASUMS256.txt. (A hardcoded byte size was used
+  # before; Node re-rolled the zip on 2026-12-06 - 37,618,919 ->
+  # 37,748,064 bytes - and the size pin failed a good binary. The
+  # checksum is the stronger and stabler gate.)
   TMPDL="$(mktemp -d)"
   if ! "$BIN" --disable-ipv6 --dir="$TMPDL" --out=node.zip --quiet \
     "https://nodejs.org/dist/v24.22.1/node-v24.22.1-win-x64.zip"; then
@@ -194,14 +214,16 @@ else
     rm -f "$BIN"
     exit 1
   fi
+  EXPECTED_SHA="$(curl -fsSL "https://nodejs.org/dist/v24.22.1/SHASUMS256.txt" | awk '$2 == "node-v24.22.1-win-x64.zip" {print $1}')"
+  ACTUAL_SHA="$(sha256sum "$TMPDL/node.zip" | awk '{print $1}')"
   SIZE="$(stat -c%s "$TMPDL/node.zip")"
   rm -rf "$TMPDL"
-  if [ "$SIZE" != "37618919" ]; then
-    echo "ERROR: aria2c download test size mismatch (got $SIZE, expected 37618919)" >&2
+  if [ -z "$EXPECTED_SHA" ] || [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    echo "ERROR: aria2c download test SHA-256 mismatch (got $ACTUAL_SHA, expected ${EXPECTED_SHA:-unavailable})" >&2
     rm -f "$BIN"
     exit 1
   fi
-  echo "Linux aria2 $ARIA2_VERSION built + real-download test passed (37,618,919 bytes)."
+  echo "Linux aria2 $ARIA2_VERSION built + real-download test passed ($SIZE bytes, SHA-256 verified)."
 fi
 
 rm -rf "$SRC_DIR"

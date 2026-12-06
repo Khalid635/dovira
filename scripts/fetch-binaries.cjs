@@ -187,19 +187,20 @@ const BINARIES_BY_PLATFORM = {
     },
     {
       name: 'ffmpeg',
-      version: '9.0',
+      version: '9.1',
       kind: 'tarxz',
       // BtbN publishes no checksum file for these assets - the version
       // check + GPL detection below is the verification. The 'latest'
-      // tag is rolling; the versioned asset name pins the 9.0 build.
-      // BtbN prints `ffmpeg version n9.0.2-...` - the check allows the
+      // tag is rolling; the versioned asset name pins the 9.1 build.
+      // (The n9.0 assets were dropped upstream - 404 on 2026-12-06.)
+      // BtbN prints `ffmpeg version n9.1-...` - the check allows the
       // 'n' prefix and any patch suffix.
-      url: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz',
+      url: 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz',
       file: 'ffmpeg',
-      zipSubdir: 'ffmpeg-n9.0-latest-linux64-gpl-9.0',
+      zipSubdir: 'ffmpeg-n9.1-latest-linux64-gpl-9.1',
       binSubdir: 'bin',
       versionArgs: ['-version'],
-      versionCheck: /ffmpeg version n?9\.0/
+      versionCheck: /ffmpeg version n?9\.1/
     },
     {
       name: 'deno',
@@ -493,7 +494,9 @@ async function installTarXz(spec) {
   const extractDir = join(BIN_DIR, `.extract-${spec.name}`)
   rmSync(extractDir, { recursive: true, force: true })
   mkdirSync(extractDir, { recursive: true })
-  await execAsync('tar', ['-xJf', tarPath, '-C', extractDir])
+  // --no-same-owner: BtbN archives carry uid 1001; extracting as a
+  // non-root user without it makes tar exit non-zero on ownership.
+  await execAsync('tar', ['-xJf', tarPath, '--no-same-owner', '-C', extractDir])
   await finishArchive(spec, tarPath, extractDir)
 }
 
