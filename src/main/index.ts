@@ -44,7 +44,7 @@ import {
 } from './security.ts'
 import { AppUpdater } from './updater.ts'
 import { ProgressWindowManager } from './progressWindows.ts'
-import { getYtDlpVersion, updateYtDlpIfOutdated } from './engines/versions.ts'
+import { adoptOfficialYtDlp, getYtDlpVersion, updateYtDlpIfOutdated } from './engines/versions.ts'
 import { initLogger, logMain } from './logger.ts'
 
 let mainWindow: BrowserWindow | null = null
@@ -481,8 +481,31 @@ app.whenReady().then(() => {
     loadEngineHashOverrides(userData),
     currentPlatform()
   )
-    .then((results) => {
-      for (const r of results) {
+    .then(async (results) => {
+      // Heal: a genuine official yt-dlp with no recorded override
+      // (updated outside the app — dev run, manual replace, a build
+      // that packaged a pre-updated binary) reads as a mismatch.
+      // Verify it against yt-dlp's official SHA2-256SUMS; on a match
+      // record the hash and treat it as ok. A tampered file can
+      // never match the official sums, so the warning below still
+      // fires for it (and when offline, adoption simply does not
+      // happen and the warning stands).
+      let healed = results
+      const yt = results.find((r) => r.name === 'yt-dlp' && r.status === 'mismatch')
+      if (yt && ytDlpBinary) {
+        const adopted = await adoptOfficialYtDlp({
+          ytDlpPath: ytDlpBinary,
+          userData,
+          recordHashOverride: recordEngineHashOverride
+        })
+        if (adopted) {
+          healed = results.map((r) =>
+            r === yt ? { ...r, status: 'ok' as const, expected: r.actual } : r
+          )
+          logMain('info', `binary check: yt-dlp adopted official ${adopted} (hash recorded)`)
+        }
+      }
+      for (const r of healed) {
         if (r.status === 'ok') logMain('info', `binary check: ${r.name} ok`)
         else if (r.status === 'unknown')
           logMain('warn', `binary check: ${r.name} has no known-good hash — cannot verify`)
@@ -492,7 +515,7 @@ app.whenReady().then(() => {
             `binary check: ${r.name} ${r.status} (expected ${r.expected ?? 'n/a'}, actual ${r.actual ?? 'n/a'})`
           )
       }
-      const bad = results.filter((r) => r.status === 'mismatch' || r.status === 'missing')
+      const bad = healed.filter((r) => r.status === 'mismatch' || r.status === 'missing')
       if (bad.length > 0) {
         void dialog.showMessageBox({
           type: 'warning',
@@ -516,7 +539,11 @@ app.whenReady().then(() => {
       binDir,
       ytDlpPath: ytDlpBinary as string,
       userData,
-      recordHashOverride: recordEngineHashOverride
+      recordHashOverride: recordEngineHashOverride,
+      knownGoodHash:
+        loadEngineHashOverrides(userData)['yt-dlp'] ??
+        getExpectedBinaryHashes()[currentPlatform()]?.['yt-dlp'] ??
+        null
     })
     lastEngineAutoUpdate = {
       checked: outcome.checked,

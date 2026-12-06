@@ -338,6 +338,176 @@ describe('versions: updateYtDlpIfOutdated (fetch + https.get mocked)', () => {
   })
 })
 
+describe('versions: adoptOfficialYtDlp + already-current adoption heal (fetch stubbed)', () => {
+  let origFetch: typeof fetch
+  let dir: string
+  let versions: typeof import('../src/main/engines/versions.ts')
+  let fileBytes: Buffer
+  let fileHash: string
+  let sumsHashForFile: string
+  let sumsOk: boolean
+  let fetchCalls: string[]
+  let recorded: { userData: string; name: string; hash: string } | null
+
+  const recordSpy = (userData: string, name: string, hash: string): boolean => {
+    recorded = { userData, name, hash }
+    return true
+  }
+
+  beforeEach(async () => {
+    origFetch = globalThis.fetch
+    dir = mkdtempSync(join(tmpdir(), 'dovira-adopt-'))
+    fileBytes = Buffer.from('official-binary-bytes')
+    fileHash = createHash('sha256').update(fileBytes).digest('hex')
+    sumsHashForFile = fileHash
+    sumsOk = true
+    fetchCalls = []
+    recorded = null
+    outputs = {}
+    failTools = new Set()
+    smokeVersion = null
+    globalThis.fetch = (async (url: string) => {
+      fetchCalls.push(String(url))
+      if (String(url) === 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ tag_name: '2026.12.06' }),
+          text: async () => ''
+        }
+      }
+      if (String(url).includes('/SHA2-256SUMS')) {
+        if (!sumsOk) return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({}),
+          text: async () => `${sumsHashForFile}  ${YTDLP_FILE}\n`
+        }
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+    }) as typeof fetch
+    versions = await import('../src/main/engines/versions.ts')
+  })
+
+  afterEach(() => {
+    globalThis.fetch = origFetch
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('adopts a genuine official binary and records its hash', async () => {
+    const binPath = join(dir, YTDLP_FILE)
+    writeFileSync(binPath, fileBytes)
+    outputs[binPath] = '2026.12.06\n'
+    const adopted = await versions.adoptOfficialYtDlp({
+      ytDlpPath: binPath,
+      userData: dir,
+      recordHashOverride: recordSpy
+    })
+    assert.equal(adopted, '2026.12.06')
+    assert.equal(recorded?.name, 'yt-dlp')
+    assert.equal(recorded?.hash, fileHash)
+    assert.ok(fetchCalls.some((u) => u.includes('/2026.12.06/SHA2-256SUMS')))
+  })
+
+  it('tampered binary (hash absent from official sums) is not adopted', async () => {
+    const binPath = join(dir, YTDLP_FILE)
+    writeFileSync(binPath, fileBytes)
+    outputs[binPath] = '2026.12.06\n'
+    sumsHashForFile = '0'.repeat(64)
+    const adopted = await versions.adoptOfficialYtDlp({
+      ytDlpPath: binPath,
+      userData: dir,
+      recordHashOverride: recordSpy
+    })
+    assert.equal(adopted, null)
+    assert.equal(recorded, null)
+  })
+
+  it('sums fetch failure -> null, no record', async () => {
+    const binPath = join(dir, YTDLP_FILE)
+    writeFileSync(binPath, fileBytes)
+    outputs[binPath] = '2026.12.06\n'
+    sumsOk = false
+    const adopted = await versions.adoptOfficialYtDlp({
+      ytDlpPath: binPath,
+      userData: dir,
+      recordHashOverride: recordSpy
+    })
+    assert.equal(adopted, null)
+    assert.equal(recorded, null)
+  })
+
+  it('unreadable version -> null and no sums fetch', async () => {
+    const binPath = join(dir, YTDLP_FILE)
+    writeFileSync(binPath, fileBytes)
+    failTools.add(binPath)
+    const adopted = await versions.adoptOfficialYtDlp({
+      ytDlpPath: binPath,
+      userData: dir,
+      recordHashOverride: recordSpy
+    })
+    assert.equal(adopted, null)
+    assert.equal(recorded, null)
+    assert.equal(
+      fetchCalls.some((u) => u.includes('SHA2-256SUMS')),
+      false
+    )
+  })
+
+  it('already-current with a drifted genuine hash records the override (the forever-warning heal)', async () => {
+    const binPath = join(dir, YTDLP_FILE)
+    writeFileSync(binPath, fileBytes)
+    outputs[binPath] = '2026.12.06\n'
+    const r = await versions.updateYtDlpIfOutdated({
+      binDir: dir,
+      ytDlpPath: binPath,
+      userData: dir,
+      recordHashOverride: recordSpy,
+      knownGoodHash: '0'.repeat(64)
+    })
+    assert.deepEqual(r, { checked: true, updated: false, version: '2026.12.06' })
+    assert.equal(recorded?.name, 'yt-dlp')
+    assert.equal(recorded?.hash, fileHash)
+    assert.equal(readFileSync(binPath).equals(fileBytes), true)
+  })
+
+  it('already-current with hash == knownGoodHash skips the sums fetch and records nothing', async () => {
+    const binPath = join(dir, YTDLP_FILE)
+    writeFileSync(binPath, fileBytes)
+    outputs[binPath] = '2026.12.06\n'
+    const r = await versions.updateYtDlpIfOutdated({
+      binDir: dir,
+      ytDlpPath: binPath,
+      userData: dir,
+      recordHashOverride: recordSpy,
+      knownGoodHash: fileHash
+    })
+    assert.deepEqual(r, { checked: true, updated: false, version: '2026.12.06' })
+    assert.equal(recorded, null)
+    assert.equal(
+      fetchCalls.some((u) => u.includes('SHA2-256SUMS')),
+      false
+    )
+  })
+
+  it('already-current with a tampered binary records nothing', async () => {
+    const binPath = join(dir, YTDLP_FILE)
+    writeFileSync(binPath, fileBytes)
+    outputs[binPath] = '2026.12.06\n'
+    sumsHashForFile = '0'.repeat(64)
+    const r = await versions.updateYtDlpIfOutdated({
+      binDir: dir,
+      ytDlpPath: binPath,
+      userData: dir,
+      recordHashOverride: recordSpy,
+      knownGoodHash: '1'.repeat(64)
+    })
+    assert.deepEqual(r, { checked: true, updated: false, version: '2026.12.06' })
+    assert.equal(recorded, null)
+  })
+})
+
 describe('versions: renameWithRetry (Windows file-lock backoff)', () => {
   let dir: string
   let versions: typeof import('../src/main/engines/versions.ts')
