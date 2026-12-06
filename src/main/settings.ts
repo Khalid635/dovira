@@ -80,7 +80,31 @@ export const DEFAULT_SETTINGS: Settings = {
   mirrorTemplates: [],
   ytdlpImpersonate: false,
   // v1.7: torrents open the file-selection dialog by default.
-  torrentStartImmediately: false
+  torrentStartImmediately: false,
+  // v1.8 (Signature core): data-cost intelligence — cost display off
+  // until the user sets a rate; no budget until they set one.
+  dataRatePerGb: 0,
+  monthlyBudgetGb: 0,
+  nightWindowEnabled: false,
+  nightWindowStart: '02:00',
+  nightWindowEnd: '06:00',
+  nightCapGb: 0,
+  localHosts: [],
+  localExemptFromBudget: true,
+  // v1.8: AI batch rules — local parser on, model refinement off.
+  aiRulesEnabled: true,
+  aiRulesUseModel: false,
+  geminiApiKeyEncrypted: '',
+  geminiApiKey: '',
+  autoRenameClean: false,
+  publisherVerify: true,
+  // v1.8: RPC/CLI/webhook — everything off until the user opts in.
+  rpcEnabled: false,
+  rpcLanEnabled: false,
+  rpcTokenEncrypted: '',
+  rpcToken: '',
+  webhookEnabled: false,
+  webhookUrl: ''
 }
 
 const COOKIE_BROWSERS = ['none', 'chrome', 'edge', 'firefox', 'brave'] as const
@@ -214,7 +238,71 @@ function normalizeSettings(next: Settings): Settings {
   next.mirrorTemplates = normalizeMirrorTemplates(next.mirrorTemplates)
   next.ytdlpImpersonate = next.ytdlpImpersonate === true
   next.torrentStartImmediately = next.torrentStartImmediately === true
+  // v1.8 (Signature core): data-cost + budget. Rates/budgets are
+  // non-negative finite numbers; 0 disables each feature.
+  next.dataRatePerGb = clampFloat(next.dataRatePerGb, 0, 0, 100_000)
+  next.monthlyBudgetGb = clampFloat(next.monthlyBudgetGb, 0, 0, 100_000)
+  next.nightWindowEnabled = next.nightWindowEnabled === true
+  if (typeof next.nightWindowStart !== 'string' || !isValidSchedulerTime(next.nightWindowStart)) {
+    next.nightWindowStart = '02:00'
+  }
+  if (typeof next.nightWindowEnd !== 'string' || !isValidSchedulerTime(next.nightWindowEnd)) {
+    next.nightWindowEnd = '06:00'
+  }
+  next.nightCapGb = clampFloat(next.nightCapGb, 0, 0, 100_000)
+  next.localHosts = normalizeLocalHosts(next.localHosts)
+  next.localExemptFromBudget = next.localExemptFromBudget !== false
+  // v1.8: AI rules + post-download intelligence.
+  next.aiRulesEnabled = next.aiRulesEnabled !== false
+  next.aiRulesUseModel = next.aiRulesUseModel === true
+  if (typeof next.geminiApiKeyEncrypted !== 'string') next.geminiApiKeyEncrypted = ''
+  if (typeof next.geminiApiKey !== 'string') next.geminiApiKey = ''
+  next.autoRenameClean = next.autoRenameClean === true
+  next.publisherVerify = next.publisherVerify !== false
+  // v1.8: RPC/CLI/webhook. LAN binding only ever turns on explicitly.
+  next.rpcEnabled = next.rpcEnabled === true
+  next.rpcLanEnabled = next.rpcLanEnabled === true
+  if (typeof next.rpcTokenEncrypted !== 'string') next.rpcTokenEncrypted = ''
+  if (typeof next.rpcToken !== 'string') next.rpcToken = ''
+  next.webhookEnabled = next.webhookEnabled === true
+  if (typeof next.webhookUrl !== 'string') next.webhookUrl = ''
+  else if (next.webhookUrl.length > 0 && !isValidWebhookUrl(next.webhookUrl)) next.webhookUrl = ''
   return next
+}
+
+function clampFloat(v: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? v : fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+function isValidWebhookUrl(v: string): boolean {
+  try {
+    const u = new URL(v)
+    return u.protocol === 'http:' || u.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/** User-listed local/BDIX hostnames — bare hosts, suffix-matched later. */
+function normalizeLocalHosts(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const item of v) {
+    if (typeof item !== 'string') continue
+    const host = item
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .split('/')[0]
+      .split(':')[0]
+      .replace(/^\.+/, '')
+    if (!host || host.length > 253) continue
+    if (!/^[a-z0-9.-]+$/.test(host)) continue
+    if (!out.includes(host)) out.push(host)
+    if (out.length >= 50) break
+  }
+  return out
 }
 
 function normalizeMirrorTemplates(v: unknown): string[] {
@@ -372,6 +460,29 @@ export class SettingsManager {
       !SCHEDULER_ACTIONS.includes(cleaned.schedulerAction as (typeof SCHEDULER_ACTIONS)[number])
     ) {
       cleaned.schedulerAction = prev.schedulerAction
+    }
+    // v1.8: night-window times + webhook URL fall back to the previous
+    // value when invalid (same pattern as schedulerTime/proxyUrl).
+    if (
+      cleaned.nightWindowStart !== undefined &&
+      (typeof cleaned.nightWindowStart !== 'string' ||
+        !isValidSchedulerTime(cleaned.nightWindowStart))
+    ) {
+      cleaned.nightWindowStart = prev.nightWindowStart
+    }
+    if (
+      cleaned.nightWindowEnd !== undefined &&
+      (typeof cleaned.nightWindowEnd !== 'string' || !isValidSchedulerTime(cleaned.nightWindowEnd))
+    ) {
+      cleaned.nightWindowEnd = prev.nightWindowEnd
+    }
+    if (
+      cleaned.webhookUrl !== undefined &&
+      typeof cleaned.webhookUrl === 'string' &&
+      cleaned.webhookUrl.length > 0 &&
+      !isValidWebhookUrl(cleaned.webhookUrl)
+    ) {
+      cleaned.webhookUrl = prev.webhookUrl
     }
     const next: Settings = normalizeSettings({ ...this.cache, ...cleaned })
     // Invalid values fall back to the previous value, not the default.

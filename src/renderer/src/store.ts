@@ -3,6 +3,7 @@ import type {
   AddOptions,
   AppInfo,
   AppUpdateState,
+  BudgetStatus,
   DownloadCategory,
   DownloadInfo,
   FileChecksumResult,
@@ -11,6 +12,7 @@ import type {
   PlainFileInfo,
   PlaylistInfo,
   ProgressEvent,
+  PublisherVerifyResult,
   RelinkResult,
   SchedulerCountdown,
   Settings,
@@ -200,6 +202,15 @@ interface Store {
   batchRemove: (deleteFile: boolean) => Promise<void>
   moveSelectedToCategory: (category: DownloadCategory, moveFile: boolean) => Promise<void>
   verifyChecksum: (id: string, expected?: string | null) => Promise<FileChecksumResult>
+  // v1.8 (Signature core): data budget + publisher verify + suggestions.
+  budget: BudgetStatus | null
+  refreshBudget: () => Promise<void>
+  verifyPublisher: (id: string) => Promise<PublisherVerifyResult>
+  applyCleanRename: (id: string) => Promise<{ ok: boolean; name?: string; error?: string }>
+  undoCleanRename: (id: string) => Promise<{ ok: boolean; error?: string }>
+  dismissRename: (id: string) => Promise<void>
+  acceptCategory: (id: string) => Promise<void>
+  dismissCategory: (id: string) => Promise<void>
 }
 
 // Event listeners + the 5s refresh interval are attached once per renderer
@@ -243,6 +254,7 @@ export const useStore = create<Store>()((set, get) => ({
   speedHistory: {},
   networkClass: null,
   schedulerCountdown: null,
+  budget: null,
 
   init: async () => {
     // Dead bridge (the preload never exposed window.dovira): no IPC call
@@ -297,6 +309,7 @@ export const useStore = create<Store>()((set, get) => ({
         initError: failed ? 'init' : null
       })
       if (failed) get().showToast('toast.initFailed')
+      void get().refreshBudget()
     }
     // The timer is cleared in `finally`: without that, a won race would
     // still reject the losing timeout promise 15s later (unhandled).
@@ -393,6 +406,11 @@ export const useStore = create<Store>()((set, get) => ({
       })
     })
     window.dovira.onStatus((ev: StatusEvent) => {
+      // v1.8: rows added outside this renderer (RPC/CLI, extension,
+      // torrent file) arrive as events for unknown ids — refresh so
+      // they (and their dialogs) appear live instead of on the next
+      // completion.
+      if (!get().downloads.some((d) => d.id === ev.id)) void get().refresh()
       set((s) => ({
         downloads: s.downloads.map((d) =>
           d.id === ev.id
@@ -470,6 +488,8 @@ export const useStore = create<Store>()((set, get) => ({
         .catch(() => {
           // Keep the last known info — a failed refresh must not blank it.
         })
+      // v1.8: the budget meter rides the same 5s tick.
+      void get().refreshBudget()
     }, 5000)
   },
 
@@ -573,6 +593,42 @@ export const useStore = create<Store>()((set, get) => ({
       }))
     }
     return res
+  },
+  // v1.8 (Signature core).
+  refreshBudget: async () => {
+    try {
+      const budget = await window.dovira.budgetStatus()
+      set({ budget })
+    } catch {
+      // Keep the last known budget state.
+    }
+  },
+  verifyPublisher: async (id) => {
+    const res = await window.dovira.verifyPublisher(id)
+    await get().refresh()
+    return res
+  },
+  applyCleanRename: async (id) => {
+    const res = await window.dovira.applyCleanRename(id)
+    await get().refresh()
+    return res
+  },
+  undoCleanRename: async (id) => {
+    const res = await window.dovira.undoCleanRename(id)
+    await get().refresh()
+    return res
+  },
+  dismissRename: async (id) => {
+    await window.dovira.dismissRename(id)
+    await get().refresh()
+  },
+  acceptCategory: async (id) => {
+    await window.dovira.acceptCategory(id)
+    await get().refresh()
+  },
+  dismissCategory: async (id) => {
+    await window.dovira.dismissCategory(id)
+    await get().refresh()
   },
   togglePin: async (id: string) => {
     await window.dovira.togglePin(id)

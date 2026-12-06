@@ -31,6 +31,22 @@ export function formatTime(ts: number | null): string {
   return new Date(ts).toLocaleString()
 }
 
+/** v1.8: taka amount — two decimals under 100, whole taka above. */
+export function formatTaka(taka: number): string {
+  if (!Number.isFinite(taka) || taka <= 0) return '৳0'
+  return taka < 100 ? `৳${taka.toFixed(2)}` : `৳${Math.round(taka).toLocaleString('en-US')}`
+}
+
+/**
+ * v1.8: estimated data cost in taka (1 GB = 1e9 bytes, matching
+ * main's estimateCostTaka). Returns null when the rate is off.
+ */
+export function dataCostTaka(bytes: number, ratePerGb: number): number | null {
+  if (!Number.isFinite(ratePerGb) || ratePerGb <= 0) return null
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0
+  return (bytes / 1_000_000_000) * ratePerGb
+}
+
 /** Download error-code → i18n key (shared by DownloadCard + ProgressWindow). */
 export function errorKey(code: string | null): string {
   switch (code) {

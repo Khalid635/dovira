@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { AddOptions, DownloadCategory, PlainFileInfo, VideoInfo } from '../../../main/types'
+import type {
+  AddOptions,
+  BatchRule,
+  DownloadCategory,
+  PlainFileInfo,
+  RuleVerdict,
+  VideoInfo
+} from '../../../main/types'
+import type { RuleItem } from '../../../main/smart/batchRules'
 import { useStore, useT } from '../store'
 import { formatBytes, formatEta } from '../util/format'
 import { buildMediaOptions } from '../util/quickAdd'
@@ -85,6 +93,32 @@ function parseClipTime(s: string): number | null {
   return null
 }
 
+/**
+ * v1.8: size estimate for a media item at a height cap — the video
+ * format at/below the cap plus the best audio-only format (or a
+ * combined format's size alone). Null when yt-dlp gave no sizes; the
+ * AI rule then honestly cannot judge size for that item.
+ */
+function estimateFormatsSize(
+  formats: { height: number | null; filesize: number | null; combined: boolean }[],
+  heightCap: number
+): number | null {
+  const sized = formats.filter((f) => typeof f.filesize === 'number' && f.filesize > 0)
+  if (sized.length === 0) return null
+  const combined = sized
+    .filter((f) => f.combined && (f.height === null || f.height <= heightCap))
+    .sort((a, b) => (b.filesize ?? 0) - (a.filesize ?? 0))[0]
+  if (combined) return combined.filesize
+  const video = sized
+    .filter((f) => f.height !== null && f.height <= heightCap)
+    .sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.filesize ?? 0) - (a.filesize ?? 0))[0]
+  const audio = sized
+    .filter((f) => f.height === null)
+    .sort((a, b) => (b.filesize ?? 0) - (a.filesize ?? 0))[0]
+  if (!video && !audio) return null
+  return (video?.filesize ?? 0) + (audio?.filesize ?? 0)
+}
+
 /** Phase 4: one batch line after "Check links". v1.5: draft-card fields. */
 interface BatchLine {
   url: string
@@ -99,6 +133,8 @@ interface BatchLine {
   /** v1.5 draft card: category (routes the folder + the persisted tag). */
   category: DownloadCategory
   sizeBytes?: number | null
+  /** v1.8: AI-rule exclusion reasons (i18n keys) when a rule unticked it. */
+  ruleReasons?: string[]
 }
 
 export default function AddDownloadDialog(): React.JSX.Element {
@@ -153,6 +189,11 @@ export default function AddDownloadDialog(): React.JSX.Element {
   const [batchText, setBatchText] = useState('')
   const [batchLines, setBatchLines] = useState<BatchLine[]>([])
   const [batchChecking, setBatchChecking] = useState(false)
+  // v1.8: AI batch rules (natural-language selection for batch/playlist).
+  const [ruleText, setRuleText] = useState('')
+  const [ruleBusy, setRuleBusy] = useState(false)
+  const [appliedRule, setAppliedRule] = useState<BatchRule | null>(null)
+  const [ruleVerdicts, setRuleVerdicts] = useState<Record<string, RuleVerdict>>({})
   // Phase 7 (v1.0): Smart features — organizer folder, smart name, duplicate panel.
   const [smartName, setSmartName] = useState<string | null>(null)
   const [useSmartName, setUseSmartName] = useState(true)
@@ -202,6 +243,10 @@ export default function AddDownloadDialog(): React.JSX.Element {
     setBatchText('')
     setBatchLines([])
     setBatchChecking(false)
+    setRuleText('')
+    setRuleBusy(false)
+    setAppliedRule(null)
+    setRuleVerdicts({})
     // Phase 7: fresh Smart state for the new dialog.
     setSmartName(null)
     setUseSmartName(true)
@@ -799,6 +844,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
                   kind: hasVideo ? ('video' as const) : ('audio' as const),
                   info: res.info,
                   selected: true,
+                  sizeBytes: estimateFormatsSize(res.info.formats, height),
                   category: guessCategory(res.info.title, hasVideo ? 'video' : 'audio')
                 }
               ]
@@ -865,6 +911,92 @@ export default function AddDownloadDialog(): React.JSX.Element {
     setBatchLines(results.slice(0, 200))
     setBatchChecking(false)
   }
+
+  // v1.8: AI batch rules — parse the natural-language rule in main,
+  // judge the current list, tick matches and annotate exclusions.
+  const extOfLine = (l: BatchLine): string | null => {
+    const fromName = (name: string | undefined): string | null => {
+      if (!name) return null
+      const m = /\.([a-z0-9]{2,5})(?:\?|#|$)/i.exec(name)
+      return m ? m[1].toLowerCase() : null
+    }
+    return (
+      fromName(l.plainFile?.filename) ??
+      l.info?.formats.find((f) => f.ext)?.ext?.toLowerCase() ??
+      fromName(l.url)
+    )
+  }
+
+  const applyRuleToBatch = async (): Promise<void> => {
+    const text = ruleText.trim()
+    if (!text || ruleBusy) return
+    setRuleBusy(true)
+    try {
+      const rule = await window.dovira.parseRule(text)
+      const items: RuleItem[] = batchLines.map((l, i) => ({
+        id: `b${i}`,
+        title: l.title ?? l.url,
+        kind: l.kind,
+        sizeBytes: estimateFormatsSize(l.info?.formats ?? [], height) ?? l.sizeBytes ?? null,
+        heights: l.info?.formats
+          .map((f) => f.height)
+          .filter((h): h is number => typeof h === 'number' && h > 0),
+        ext: extOfLine(l),
+        subtitleLangs: l.info?.subtitleLangs,
+        autoCaptionLangs: l.info?.autoCaptionLangs,
+        durationSec: l.info?.duration ?? null
+      }))
+      const verdicts = await window.dovira.applyRule(rule, items)
+      const byId = new Map(verdicts.map((v) => [v.id, v]))
+      setBatchLines((prev) =>
+        prev.map((l, i) => {
+          const v = byId.get(`b${i}`)
+          if (l.status !== 'ready' || !v) return l
+          return { ...l, selected: v.match, ruleReasons: v.match ? undefined : v.reasons }
+        })
+      )
+      setAppliedRule(rule)
+      setRuleVerdicts(Object.fromEntries(verdicts.map((v) => [v.id, v])))
+    } finally {
+      setRuleBusy(false)
+    }
+  }
+
+  const applyRuleToPlaylist = async (): Promise<void> => {
+    const text = ruleText.trim()
+    if (!text || ruleBusy || !dialogPlaylist) return
+    setRuleBusy(true)
+    try {
+      const rule = await window.dovira.parseRule(text)
+      // Playlist entries carry only title + duration — size/height/
+      // subtitle constraints pass honestly (main never excludes what
+      // it cannot prove).
+      const items: RuleItem[] = dialogPlaylist.entries.map((e) => ({
+        id: e.id,
+        title: e.title,
+        durationSec: e.duration
+      }))
+      const verdicts = await window.dovira.applyRule(rule, items)
+      setSelectedIds(new Set(verdicts.filter((v) => v.match).map((v) => v.id)))
+      setAppliedRule(rule)
+      setRuleVerdicts(Object.fromEntries(verdicts.map((v) => [v.id, v])))
+    } finally {
+      setRuleBusy(false)
+    }
+  }
+
+  const clearRule = (): void => {
+    setAppliedRule(null)
+    setRuleVerdicts({})
+    setRuleText('')
+    setBatchLines((prev) =>
+      prev.map((l) => (l.status === 'ready' ? { ...l, selected: true, ruleReasons: undefined } : l))
+    )
+    if (dialogPlaylist) setSelectedIds(new Set(dialogPlaylist.entries.map((e) => e.id)))
+  }
+
+  const ruleMatchedCount = Object.values(ruleVerdicts).filter((v) => v.match).length
+  const ruleTotalCount = Object.keys(ruleVerdicts).length
 
   // Phase 4: batch "Download all" — videos at the Settings default quality,
   // audio-only URLs as 320kbps MP3, plain files + torrents via addDownload.
@@ -937,6 +1069,54 @@ export default function AddDownloadDialog(): React.JSX.Element {
       // Phase 7: a hand-picked folder wins — the organizer stops overriding it.
       setSaveDirTouched(true)
     }
+  }
+
+  // v1.8: the AI-rule bar shared by the batch draft + playlist lists.
+  const ruleBar = (
+    onApply: () => Promise<void>,
+    checking = false
+  ): React.JSX.Element | null => {
+    if (!settings?.aiRulesEnabled) return null
+    return (
+      <div className="mt-3" data-testid="rule-bar">
+        <div className="flex gap-2">
+          <input
+            className="input flex-1 text-[13px]"
+            value={ruleText}
+            placeholder={t('dialog.rulePlaceholder')}
+            aria-label={t('dialog.ruleTitle')}
+            data-testid="rule-input"
+            onChange={(e) => setRuleText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void onApply()
+              }
+            }}
+          />
+          <button
+            className="btn btn-sm shrink-0"
+            data-testid="rule-apply"
+            disabled={ruleBusy || checking || !ruleText.trim()}
+            onClick={() => void onApply()}
+          >
+            {ruleBusy ? t('app.loading') : t('dialog.ruleApply')}
+          </button>
+          {appliedRule && (
+            <button className="btn btn-ghost btn-sm shrink-0" onClick={clearRule}>
+              {t('dialog.ruleClear')}
+            </button>
+          )}
+        </div>
+        {appliedRule && (
+          <div className="mt-1 text-[12px] text-[var(--muted)]" data-testid="rule-summary">
+            {t('dialog.ruleMatched', { n: ruleMatchedCount, total: ruleTotalCount })}
+            {appliedRule.unparsed.length > 0 &&
+              ` · ${t('dialog.ruleUnparsed', { parts: appliedRule.unparsed.join(' · ') })}`}
+          </div>
+        )}
+      </div>
+    )
   }
 
   const pasteFromClipboard = async (): Promise<void> => {
@@ -1042,6 +1222,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
                 {batchChecking ? t('app.loading') : t('dialog.batchCheck')}
               </button>
             </div>
+            {batchLines.length > 0 && ruleBar(applyRuleToBatch, batchChecking)}
             {batchLines.length > 0 && (
               <div className="max-h-[300px] space-y-2 overflow-y-auto pr-1">
                 <div className="text-[12px] text-[var(--muted)]">{t('dialog.batchDraftHint')}</div>
@@ -1080,6 +1261,12 @@ export default function AddDownloadDialog(): React.JSX.Element {
                           </span>
                         ) : null}
                       </div>
+                      {l.ruleReasons && l.ruleReasons.length > 0 && (
+                        <div className="mt-0.5 text-[11px] text-[var(--warning)]">
+                          {t('dialog.ruleExcluded')}:{' '}
+                          {l.ruleReasons.map((r) => t(r)).join(' · ')}
+                        </div>
+                      )}
                     </div>
                     {l.status === 'ready' ? (
                       <select
@@ -1558,32 +1745,49 @@ export default function AddDownloadDialog(): React.JSX.Element {
                 })}
               </span>
             </div>
+            {ruleBar(applyRuleToPlaylist)}
+            {settings?.aiRulesEnabled && (
+              <div className="mt-1 text-[11px] text-[var(--muted)]">
+                {t('dialog.rulePlaylistNote')}
+              </div>
+            )}
             <div className="mt-2 max-h-[220px] space-y-1 overflow-y-auto pr-1">
-              {dialogPlaylist.entries.map((e) => (
-                <label
-                  key={e.id}
-                  className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[13px]"
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedIds.has(e.id)}
-                    onChange={(ev) => {
-                      const next = new Set(selectedIds)
-                      if (ev.target.checked) next.add(e.id)
-                      else next.delete(e.id)
-                      setSelectedIds(next)
-                    }}
-                  />
-                  <span className="min-w-0 flex-1 truncate" title={e.title}>
-                    {e.title}
-                  </span>
-                  {e.duration !== null && (
-                    <span className="shrink-0 tabular-nums text-[var(--muted)]">
-                      {formatEta(e.duration)}
+              {dialogPlaylist.entries.map((e) => {
+                const verdict = ruleVerdicts[e.id]
+                return (
+                  <label
+                    key={e.id}
+                    className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border)] px-3 py-1.5 text-[13px]"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.has(e.id)}
+                      onChange={(ev) => {
+                        const next = new Set(selectedIds)
+                        if (ev.target.checked) next.add(e.id)
+                        else next.delete(e.id)
+                        setSelectedIds(next)
+                      }}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate" title={e.title}>
+                        {e.title}
+                      </span>
+                      {verdict && !verdict.match && (
+                        <span className="block text-[11px] text-[var(--warning)]">
+                          {t('dialog.ruleExcluded')}:{' '}
+                          {verdict.reasons.map((r) => t(r)).join(' · ')}
+                        </span>
+                      )}
                     </span>
-                  )}
-                </label>
-              ))}
+                    {e.duration !== null && (
+                      <span className="shrink-0 tabular-nums text-[var(--muted)]">
+                        {formatEta(e.duration)}
+                      </span>
+                    )}
+                  </label>
+                )
+              })}
             </div>
 
             <div className="seg-tabs mt-4" role="tablist">

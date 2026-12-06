@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react'
 import { useStore, useT } from '../store'
-import { formatBytes, formatEta, formatSpeed, formatTime, errorKey } from '../util/format'
+import {
+  dataCostTaka,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  formatTaka,
+  formatTime,
+  errorKey
+} from '../util/format'
 import { errorAction, errorActionKey } from '../util/errorActions'
 import { speedGraphPolyline } from '../util/graph'
 import { countDownloadedPieces, percentOf } from '../util/pieces'
@@ -9,6 +17,7 @@ import type {
   DownloadCategory,
   DownloadInfo,
   FileChecksumResult,
+  PublisherVerifyResult,
   RelinkResult
 } from '../../../main/types'
 import ChunkMap from './ChunkMap'
@@ -91,6 +100,19 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
   const resolveNameConflict = useStore((s) => s.resolveNameConflict)
   const relinkDownload = useStore((s) => s.relinkDownload)
   const reopenTorrentSelection = useStore((s) => s.reopenTorrentSelection)
+  // v1.8 (Signature core).
+  const verifyPublisher = useStore((s) => s.verifyPublisher)
+  const applyCleanRename = useStore((s) => s.applyCleanRename)
+  const undoCleanRename = useStore((s) => s.undoCleanRename)
+  const dismissRename = useStore((s) => s.dismissRename)
+  const acceptCategory = useStore((s) => s.acceptCategory)
+  const dismissCategory = useStore((s) => s.dismissCategory)
+  const duplicateOf = useStore((s) =>
+    d.duplicateOfId ? (s.downloads.find((x) => x.id === d.duplicateOfId) ?? null) : null
+  )
+  const [publisherResult, setPublisherResult] = useState<PublisherVerifyResult | null>(null)
+  const [publisherBusy, setPublisherBusy] = useState(false)
+  const [renameBusy, setRenameBusy] = useState(false)
   const [expected, setExpected] = useState('')
   const [checksum, setChecksum] = useState<FileChecksumResult | null>(null)
   const [checksumBusy, setChecksumBusy] = useState(false)
@@ -152,6 +174,24 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
   const action = errorAction(d.errorCode)
   const actionKey = errorActionKey(d.errorCode)
 
+  // v1.8 (Signature core) derived state.
+  const costBytes = d.totalBytes > 0 ? d.totalBytes : d.doneBytes
+  const cost = dataCostTaka(costBytes, settings?.dataRatePerGb ?? 0)
+  const isGithubRelease = /github\.com\/[^/]+\/[^/]+\/releases\/download\//i.test(d.url)
+  const showPublisher =
+    d.status === 'completed' &&
+    (isGithubRelease || d.publisherVerified !== null || d.publisherSha256 !== null)
+  const runPublisherVerify = (): void => {
+    setPublisherBusy(true)
+    void verifyPublisher(d.id)
+      .then((res) => setPublisherResult(res))
+      .finally(() => setPublisherBusy(false))
+  }
+  const runRename = (fn: (id: string) => Promise<unknown>): void => {
+    setRenameBusy(true)
+    void fn(d.id).finally(() => setRenameBusy(false))
+  }
+
   return (
     <>
       <div className="drawer-backdrop" onClick={closeDetail} />
@@ -207,6 +247,12 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
                     vectorEffect="non-scaling-stroke"
                   />
                 </svg>
+              </div>
+            )}
+            {d.budgetPaused && (
+              <div className="drawer-note" data-testid="budget-paused-note">
+                <span className="badge badge-budget">{t('card.budgetPaused')}</span>{' '}
+                {t('drawer.budgetPausedNote')}
               </div>
             )}
             <div className="drawer-actions">
@@ -537,7 +583,87 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
                   <span>{formatTime(d.completedAt)}</span>
                 </>
               )}
+              {cost !== null && costBytes > 0 && (
+                <>
+                  <span>{t('drawer.dataCost')}</span>
+                  <span className="tabular-nums" data-testid="drawer-cost">
+                    ≈{formatTaka(cost)}
+                  </span>
+                </>
+              )}
+              {d.isLocal && (
+                <>
+                  <span>{t('drawer.route')}</span>
+                  <span>
+                    <span className="badge badge-local">{t('card.local')}</span>{' '}
+                    {t('drawer.localRoute')}
+                  </span>
+                </>
+              )}
             </div>
+            {d.duplicateOfId && (
+              <div className="drawer-note" data-testid="duplicate-note">
+                {t('drawer.duplicateContent', {
+                  name: duplicateOf?.filename ?? t('drawer.duplicateUnknown')
+                })}
+              </div>
+            )}
+            {d.categorySuggested && d.categorySuggested !== categoryOf(d) && (
+              <div className="drawer-note" data-testid="category-suggestion">
+                {t('drawer.categorySuggestion', {
+                  category: t(`category.${d.categorySuggested}`)
+                })}
+                <div className="drawer-error-buttons">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void acceptCategory(d.id)}
+                  >
+                    {t('drawer.categoryAccept')}
+                  </button>
+                  <button className="btn btn-sm" onClick={() => void dismissCategory(d.id)}>
+                    {t('drawer.categoryDismiss')}
+                  </button>
+                </div>
+              </div>
+            )}
+            {d.suggestedName && (
+              <div className="drawer-note" data-testid="rename-suggestion">
+                <div>{t('drawer.renameSuggestion')}</div>
+                <div className="mt-1 font-mono text-[12px]" title={d.suggestedName}>
+                  {d.filename} → {d.suggestedName}
+                </div>
+                <div className="drawer-error-buttons">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={renameBusy}
+                    onClick={() => runRename(applyCleanRename)}
+                  >
+                    {t('drawer.renameApply')}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={renameBusy}
+                    onClick={() => void dismissRename(d.id)}
+                  >
+                    {t('drawer.renameDismiss')}
+                  </button>
+                </div>
+              </div>
+            )}
+            {!d.suggestedName && d.originalFilename && (
+              <div className="drawer-note" data-testid="rename-applied">
+                {t('drawer.renameApplied', { name: d.originalFilename })}
+                <div className="drawer-error-buttons">
+                  <button
+                    className="btn btn-sm"
+                    disabled={renameBusy}
+                    onClick={() => runRename(undoCleanRename)}
+                  >
+                    {t('drawer.renameUndo')}
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="drawer-category">
               <span className="drawer-row-label">{t('drawer.category')}</span>
               <select
@@ -565,6 +691,55 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
               </button>
             </div>
           </section>
+
+          {showPublisher && (
+            <section className="drawer-section" data-testid="publisher-section">
+              <h3 className="drawer-section-title">
+                <IconShield size={14} /> {t('drawer.publisher')}
+              </h3>
+              <p className="drawer-note">{t('drawer.publisherHint')}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {d.publisherVerified === true && (
+                  <span className="badge badge-publisher">
+                    <IconShield size={11} /> {t('card.publisherVerified')}
+                  </span>
+                )}
+                {d.publisherVerified === false && (
+                  <span className="badge badge-mismatch">{t('card.publisherMismatch')}</span>
+                )}
+                {d.publisherVerified === null && (
+                  <span className="badge">{t('drawer.publisherNotChecked')}</span>
+                )}
+                <button
+                  className="btn btn-primary btn-sm"
+                  data-testid="verify-publisher"
+                  disabled={publisherBusy}
+                  onClick={runPublisherVerify}
+                >
+                  <IconShield size={14} />
+                  {publisherBusy ? t('drawer.verifying') : t('drawer.publisherReverify')}
+                </button>
+              </div>
+              {d.publisherVerified === false && (
+                <div className="drawer-error mt-2">{t('drawer.publisherMismatchNote')}</div>
+              )}
+              {publisherResult && publisherResult.outcome === 'no-digest' && (
+                <div className="drawer-note mt-2">{t('drawer.publisherNoDigest')}</div>
+              )}
+              {publisherResult &&
+                (publisherResult.outcome === 'fetch-failed' ||
+                  publisherResult.outcome === 'read-failed') && (
+                  <div className="drawer-error mt-2">{t('drawer.publisherFailed')}</div>
+                )}
+              {(publisherResult?.publisherSha256 ?? d.publisherSha256) && (
+                <CopyRow
+                  label={t('drawer.publisherSha')}
+                  value={(publisherResult?.publisherSha256 ?? d.publisherSha256) as string}
+                  mono
+                />
+              )}
+            </section>
+          )}
 
           {d.status === 'completed' && (
             <section className="drawer-section">

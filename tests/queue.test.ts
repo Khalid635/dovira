@@ -878,4 +878,25 @@ describe('QueueManager', () => {
       q2.shutdown()
     }
   })
+
+  it('v1.8 RPC gids are 16 hex chars and resolve back to the row', async () => {
+    const id = seedRow({ status: 'paused' })
+    const q2 = makeQueue(aria2, ytdlp)
+    try {
+      const port = q2.rpcPort()
+      const waiting = port.listWaiting()
+      const mine = waiting.find((s) => s.files[0]?.path.endsWith('seed.zip'))
+      assert.ok(mine, 'seeded row is listed')
+      assert.match(mine.gid, /^[0-9a-f]{16}$/)
+      assert.notEqual(mine.gid, id)
+      // Resolves by gid and by raw id (back-compat).
+      assert.equal(port.tellStatus(mine.gid)?.gid, mine.gid)
+      assert.equal(port.tellStatus(id)?.gid, mine.gid)
+      assert.equal(port.tellStatus('ffffffffffffffff'), null)
+      assert.equal(port.pause(mine.gid), true)
+      assert.equal(port.pause('ffffffffffffffff'), false)
+    } finally {
+      q2.shutdown()
+    }
+  })
 })

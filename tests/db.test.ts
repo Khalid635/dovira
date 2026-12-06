@@ -53,7 +53,7 @@ describe('DoviraDb', () => {
     return id
   }
 
-  it('fresh db: migrations to v8, settings empty, subscriptions table works', () => {
+  it('fresh db: migrations to v9, settings empty, subscriptions table works', () => {
     assert.equal(db.getSetting('anything'), null)
     assert.deepEqual(db.listDownloads(), [])
     assert.deepEqual(db.listSubscriptions(), [])
@@ -62,7 +62,7 @@ describe('DoviraDb', () => {
       user_version: number
     }
     raw.close()
-    assert.equal(row.user_version, 8)
+    assert.equal(row.user_version, 9)
   })
 
   it('insert + get round-trip: defaults (engine aria2, sortOrder=createdAt, pinned false)', () => {
@@ -330,7 +330,9 @@ describe('DoviraDb', () => {
     // Corrupt JSON falls back to empty selection, never throws.
     const raw = new DatabaseSync(dbPath)
     raw
-      .prepare("UPDATE downloads SET torrent_files = 'nope', torrent_selection = 'nah' WHERE id = 'dl-torrent'")
+      .prepare(
+        "UPDATE downloads SET torrent_files = 'nope', torrent_selection = 'nah' WHERE id = 'dl-torrent'"
+      )
       .run()
     raw.close()
     const d2 = db.getDownload('dl-torrent')

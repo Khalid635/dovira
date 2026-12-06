@@ -4,9 +4,11 @@ import type {
   AccentId,
   ExtensionApiStatus,
   ImpersonateStatus,
+  RpcStatus,
   SchedulerStatus,
   Settings
 } from '../../../main/types'
+import { formatBytes, formatTaka } from '../util/format'
 import { AVAILABLE_LOCALES, type Language } from '../i18n'
 import { IconCheck } from './icons'
 import { presetIdForTemplate, presetTemplate, type NamePresetId } from '../util/namePresets'
@@ -71,6 +73,8 @@ const SECTIONS = [
   { id: 'settings-scheduler', labelKey: 'settings.navScheduler' },
   { id: 'settings-video-audio', labelKey: 'settings.navVideoAudio' },
   { id: 'settings-smart', labelKey: 'settings.navSmart' },
+  { id: 'settings-data-budget', labelKey: 'settings.navDataBudget' },
+  { id: 'settings-automation', labelKey: 'settings.navAutomation' },
   { id: 'settings-engines', labelKey: 'settings.navEngines' },
   { id: 'settings-app-update', labelKey: 'settings.navAppUpdate' },
   { id: 'settings-about', labelKey: 'settings.navAbout' }
@@ -117,6 +121,51 @@ export default function SettingsPage(): React.JSX.Element {
   const [modelTesting, setModelTesting] = useState(false)
   const [modelTest, setModelTest] = useState<{ ok: boolean; error?: string } | null>(null)
   const [templatePreview, setTemplatePreview] = useState('')
+  // v1.8 (Signature core): budget meter, local-hosts buffer, RPC + Gemini key.
+  const budget = useStore((s) => s.budget)
+  const refreshBudget = useStore((s) => s.refreshBudget)
+  const [localHostsText, setLocalHostsText] = useState<string | null>(null)
+  const [rpcStatus, setRpcStatus] = useState<RpcStatus | null>(null)
+  const [rpcTokenCopied, setRpcTokenCopied] = useState(false)
+  const [geminiKeyInput, setGeminiKeyInput] = useState('')
+  const [geminiKeySet, setGeminiKeySet] = useState<boolean | null>(null)
+  useEffect(() => {
+    void refreshBudget()
+  }, [refreshBudget])
+  useEffect(() => {
+    if (typeof window.dovira === 'undefined') return
+    void window.dovira
+      .rpcStatus()
+      .then(setRpcStatus)
+      .catch(() => setRpcStatus(null))
+    void window.dovira
+      .geminiKeyStatus()
+      .then((s) => setGeminiKeySet(s.set))
+      .catch(() => setGeminiKeySet(null))
+  }, [settings?.rpcEnabled, settings?.rpcLanEnabled])
+  const saveGeminiKey = async (): Promise<void> => {
+    const res = await window.dovira.setGeminiKey(geminiKeyInput.trim())
+    setGeminiKeySet(res.set)
+    setGeminiKeyInput('')
+  }
+  const clearGeminiKey = async (): Promise<void> => {
+    const res = await window.dovira.setGeminiKey('')
+    setGeminiKeySet(res.set)
+  }
+  const regenerateRpc = async (): Promise<void> => {
+    const status = await window.dovira.regenerateRpcToken()
+    setRpcStatus(status)
+  }
+  const copyRpcToken = async (): Promise<void> => {
+    if (!rpcStatus?.token) return
+    try {
+      await navigator.clipboard.writeText(rpcStatus.token)
+      setRpcTokenCopied(true)
+      setTimeout(() => setRpcTokenCopied(false), 2000)
+    } catch {
+      // Clipboard unavailable — the token text stays selectable.
+    }
+  }
 
   useEffect(() => {
     void loadEngines(false)
@@ -1263,6 +1312,396 @@ export default function SettingsPage(): React.JSX.Element {
               </div>
             </>
           )}
+        </section>
+
+        {/* v1.8 (Signature core): data-cost intelligence. */}
+        <section
+          id="settings-data-budget"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-data-budget'}
+        >
+          <div className="settings-head">
+            <h2 className="text-[14px] font-semibold">{t('settings.dataBudget')}</h2>
+          </div>
+
+          {budget && (
+            <div className="settings-field" data-testid="settings-budget-meter">
+              <div className="text-[13px] tabular-nums">
+                {t('settings.budgetUsed', {
+                  used: formatBytes(budget.monthBytes),
+                  budget:
+                    budget.budgetBytes > 0
+                      ? formatBytes(budget.budgetBytes)
+                      : t('settings.budgetNone')
+                })}
+                {budget.monthCostTaka > 0 && ` · ${formatTaka(budget.monthCostTaka)}`}
+              </div>
+              {budget.budgetBytes > 0 && (
+                <div className="budget-meter-track mt-2" style={{ width: '100%' }}>
+                  <div
+                    className={`budget-meter-fill ${
+                      budget.monthBytes >= budget.budgetBytes
+                        ? 'budget-meter-full'
+                        : budget.monthBytes >= budget.budgetBytes * 0.8
+                          ? 'budget-meter-high'
+                          : ''
+                    }`}
+                    style={{
+                      width: `${Math.min(100, (budget.monthBytes / budget.budgetBytes) * 100)}%`
+                    }}
+                  />
+                </div>
+              )}
+              <div className="mt-1 text-[12px] tabular-nums text-[var(--muted)]">
+                {t('settings.budgetLocalBytes', { size: formatBytes(budget.monthLocalBytes) })}
+                {budget.lastNightBytes > 0 &&
+                  ` · ${t('settings.budgetLastNight', { size: formatBytes(budget.lastNightBytes) })}`}
+              </div>
+              {budget.holdReason && (
+                <div className="mt-1">
+                  <span className="badge badge-budget">
+                    {t(
+                      budget.holdReason === 'outside-window'
+                        ? 'stats.holdOutside'
+                        : budget.holdReason === 'budget-exhausted'
+                          ? 'stats.holdBudget'
+                          : 'stats.holdNightCap'
+                    )}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="settings-field">
+            <label className="block">
+              <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                {t('settings.dataRate')}
+              </span>
+              <input
+                className="input w-32"
+                type="number"
+                min={0}
+                step={0.5}
+                value={settings.dataRatePerGb}
+                data-testid="settings-data-rate"
+                onChange={(e) => set({ dataRatePerGb: Number(e.target.value) })}
+              />
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.dataRateHint')}</p>
+          </div>
+
+          <div className="settings-field">
+            <label className="block">
+              <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                {t('settings.monthlyBudget')}
+              </span>
+              <input
+                className="input w-32"
+                type="number"
+                min={0}
+                step={0.5}
+                value={settings.monthlyBudgetGb}
+                data-testid="settings-monthly-budget"
+                onChange={(e) => set({ monthlyBudgetGb: Number(e.target.value) })}
+              />
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">
+              {t('settings.monthlyBudgetHint')}
+            </p>
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.nightWindow')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.nightWindowEnabled}
+                  data-testid="settings-night-window"
+                  onChange={(e) => set({ nightWindowEnabled: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.nightWindowHint')}</p>
+            {settings.nightWindowEnabled && (
+              <div className="mt-2 flex flex-wrap items-end gap-3">
+                <label className="block">
+                  <span className="mb-1 block text-[12px] text-[var(--muted)]">
+                    {t('settings.nightStart')}
+                  </span>
+                  <input
+                    className="input w-28"
+                    type="time"
+                    value={settings.nightWindowStart}
+                    onChange={(e) => set({ nightWindowStart: e.target.value })}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[12px] text-[var(--muted)]">
+                    {t('settings.nightEnd')}
+                  </span>
+                  <input
+                    className="input w-28"
+                    type="time"
+                    value={settings.nightWindowEnd}
+                    onChange={(e) => set({ nightWindowEnd: e.target.value })}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[12px] text-[var(--muted)]">
+                    {t('settings.nightCap')}
+                  </span>
+                  <input
+                    className="input w-28"
+                    type="number"
+                    min={0}
+                    step={0.5}
+                    value={settings.nightCapGb}
+                    onChange={(e) => set({ nightCapGb: Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          <div className="settings-field">
+            <label className="block">
+              <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                {t('settings.localHosts')}
+              </span>
+              <textarea
+                className="input w-full"
+                rows={3}
+                value={localHostsText ?? settings.localHosts.join('\n')}
+                placeholder="bdix.example.com"
+                onChange={(e) => setLocalHostsText(e.target.value)}
+                onBlur={() => {
+                  if (localHostsText !== null) {
+                    set({
+                      localHosts: localHostsText
+                        .split(/[\n,]+/)
+                        .map((h) => h.trim())
+                        .filter((h) => h.length > 0)
+                    })
+                    setLocalHostsText(null)
+                  }
+                }}
+              />
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.localHostsHint')}</p>
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.localExempt')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.localExemptFromBudget}
+                  onChange={(e) => set({ localExemptFromBudget: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.localExemptHint')}</p>
+          </div>
+        </section>
+
+        {/* v1.8 (Signature core): AI rules + RPC/CLI/webhook automation. */}
+        <section
+          id="settings-automation"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-automation'}
+        >
+          <div className="settings-head">
+            <h2 className="text-[14px] font-semibold">{t('settings.automation')}</h2>
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.aiRules')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.aiRulesEnabled}
+                  data-testid="settings-ai-rules"
+                  onChange={(e) => set({ aiRulesEnabled: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.aiRulesHint')}</p>
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.aiRulesModel')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.aiRulesUseModel}
+                  onChange={(e) => set({ aiRulesUseModel: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.aiRulesModelHint')}</p>
+          </div>
+
+          <div className="settings-field">
+            <label className="block">
+              <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                {t('settings.geminiKey')}
+              </span>
+              <span className="flex gap-2">
+                <input
+                  className="input flex-1"
+                  type="password"
+                  value={geminiKeyInput}
+                  placeholder={
+                    geminiKeySet ? t('settings.geminiKeySet') : t('settings.geminiKeyNotSet')
+                  }
+                  autoComplete="off"
+                  onChange={(e) => setGeminiKeyInput(e.target.value)}
+                />
+                <button
+                  className="btn btn-sm"
+                  disabled={!geminiKeyInput.trim()}
+                  onClick={() => void saveGeminiKey()}
+                >
+                  {t('settings.geminiKeySave')}
+                </button>
+                {geminiKeySet && (
+                  <button className="btn btn-ghost btn-sm" onClick={() => void clearGeminiKey()}>
+                    {t('settings.geminiKeyClear')}
+                  </button>
+                )}
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.geminiKeyHint')}</p>
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.autoRenameClean')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.autoRenameClean}
+                  onChange={(e) => set({ autoRenameClean: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">
+              {t('settings.autoRenameCleanHint')}
+            </p>
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.publisherVerify')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.publisherVerify}
+                  onChange={(e) => set({ publisherVerify: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">
+              {t('settings.publisherVerifyHint')}
+            </p>
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.rpc')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.rpcEnabled}
+                  data-testid="settings-rpc"
+                  onChange={(e) => set({ rpcEnabled: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.rpcHint')}</p>
+            {settings.rpcEnabled && (
+              <div className="mt-2 space-y-2">
+                <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                  <span
+                    className={`badge ${rpcStatus?.running ? 'badge-completed' : 'badge-failed'}`}
+                  >
+                    {rpcStatus?.running
+                      ? t('settings.rpcRunning', { port: rpcStatus.port ?? 0 })
+                      : t('settings.rpcStopped')}
+                  </span>
+                </div>
+                <label className="block">
+                  <span className="mb-1 block text-[12px] text-[var(--muted)]">
+                    {t('settings.rpcToken')}
+                  </span>
+                  <span className="flex gap-2">
+                    <input
+                      className="input flex-1 font-mono text-[12px]"
+                      value={rpcStatus?.token ?? ''}
+                      readOnly
+                    />
+                    <button className="btn btn-sm" onClick={() => void copyRpcToken()}>
+                      {rpcTokenCopied ? t('settings.copied') : t('settings.copy')}
+                    </button>
+                    <button className="btn btn-ghost btn-sm" onClick={() => void regenerateRpc()}>
+                      {t('settings.rpcRegenerate')}
+                    </button>
+                  </span>
+                </label>
+                <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+                  <span>{t('settings.rpcLan')}</span>
+                  <span className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings.rpcLanEnabled}
+                      onChange={(e) => set({ rpcLanEnabled: e.target.checked })}
+                    />
+                    <span className="switch-track" />
+                  </span>
+                </label>
+                {settings.rpcLanEnabled && (
+                  <p className="text-[12px] text-[var(--warning)]">{t('settings.rpcLanWarning')}</p>
+                )}
+                <p className="text-[12px] text-[var(--muted)]">{t('settings.cliHint')}</p>
+              </div>
+            )}
+          </div>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.webhook')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.webhookEnabled}
+                  onChange={(e) => set({ webhookEnabled: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.webhookHint')}</p>
+            {settings.webhookEnabled && (
+              <input
+                className="input mt-2 w-full"
+                value={settings.webhookUrl}
+                placeholder="https://…"
+                aria-label={t('settings.webhookUrl')}
+                onChange={(e) => set({ webhookUrl: e.target.value })}
+              />
+            )}
+          </div>
         </section>
 
         <section

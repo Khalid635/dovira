@@ -29,12 +29,43 @@ import type { SubscriptionManager } from './smart/subscriptions.ts'
 import type {
   AddOptions,
   AppUpdateState,
+  BatchRule,
   EngineAutoUpdateStatus,
   ExtensionApiStatus,
   GrabberScanResult,
   ImpersonateStatus,
+  RpcStatus,
   Settings
 } from './types.ts'
+import { emptyRule, mergeModelRule, type RuleItem } from './smart/batchRules.ts'
+import { GEMINI_KEY_KEYS, loadSecret, storeSecret } from './secretStore.ts'
+import { safeStorage } from 'electron'
+import type { TokenCrypto } from './tokenStore.ts'
+
+/** safeStorage adapter for secretStore (same shape as index/localApi). */
+const secretCrypto: TokenCrypto = {
+  isAvailable: () => safeStorage.isEncryptionAvailable(),
+  encrypt: (plain: string) => {
+    const buf = safeStorage.encryptString(plain)
+    if (!buf || buf.length === 0) throw new Error('safeStorage encryption failed')
+    return buf.toString('base64')
+  },
+  decrypt: (ciphertext: string) => {
+    const plain = safeStorage.decryptString(Buffer.from(ciphertext, 'base64'))
+    if (!plain) throw new Error('safeStorage decryption failed')
+    return plain
+  }
+}
+
+/**
+ * v1.8: secrets never cross to the renderer. Settings responses
+ * blank the Gemini key + RPC token fields (ciphertext included);
+ * the renderer learns "a key is set" from dedicated status IPCs,
+ * and writes keys only through setGeminiKey / rpc:regenerate.
+ */
+function sanitizeSettings(s: Settings): Settings {
+  return { ...s, geminiApiKey: '', geminiApiKeyEncrypted: '', rpcToken: '', rpcTokenEncrypted: '' }
+}
 import { logMain } from './logger.ts'
 import { runDiagnostics } from './diagnostics.ts'
 import type { Aria2Manager } from './engines/aria2.ts'
@@ -73,6 +104,10 @@ export interface IpcDeps {
   getLastEngineAutoUpdate: () => EngineAutoUpdateStatus | null
   /** v1.6: yt-dlp impersonation support + active target (Settings > Engines). */
   getImpersonateStatus: () => Promise<ImpersonateStatus>
+  /** v1.8: RPC server status (Settings > Automation). */
+  getRpcStatus: () => RpcStatus
+  /** v1.8: regenerate the RPC token; returns the fresh status. */
+  regenerateRpcToken: () => RpcStatus
 }
 
 /**
@@ -334,6 +369,76 @@ export function registerIpc(deps: IpcDeps): void {
     })
   })
   ipcMain.handle('dovira:smart:testLocalModel', () => queue.testLocalModel())
+  // ---------------------------------------------------------------
+  // v1.8 (Signature core): budget, AI rules, publisher verify,
+  // clean rename, category suggestion, RPC.
+  // ---------------------------------------------------------------
+  ipcMain.handle('dovira:budget:status', () => queue.budgetStatus())
+  ipcMain.handle('dovira:smart:parseRule', (_e, text: unknown) =>
+    queue.parseRule(typeof text === 'string' ? text.slice(0, 2000) : '')
+  )
+  ipcMain.handle('dovira:smart:applyRule', (_e, rule: unknown, items: unknown) => {
+    // Re-validate the rule through the same clamp the model merge
+    // uses — renderer input is never trusted as-is.
+    const clean: BatchRule = mergeModelRule(emptyRule(), rule)
+    const list: RuleItem[] = Array.isArray(items)
+      ? items
+          .filter(
+            (i): i is Record<string, unknown> =>
+              i !== null && typeof i === 'object' && !Array.isArray(i)
+          )
+          .slice(0, 2000)
+          .map((i) => ({
+            id: typeof i.id === 'string' ? i.id : '',
+            title: typeof i.title === 'string' ? i.title.slice(0, 500) : '',
+            heights: Array.isArray(i.heights)
+              ? i.heights.filter((h): h is number => typeof h === 'number' && h > 0).slice(0, 32)
+              : undefined,
+            sizeBytes: typeof i.sizeBytes === 'number' ? i.sizeBytes : null,
+            ext: typeof i.ext === 'string' ? i.ext.slice(0, 16) : null,
+            kind:
+              i.kind === 'video' || i.kind === 'audio' || i.kind === 'file' ? i.kind : undefined,
+            subtitleLangs: Array.isArray(i.subtitleLangs)
+              ? i.subtitleLangs.filter((x): x is string => typeof x === 'string').slice(0, 64)
+              : undefined,
+            autoCaptionLangs: Array.isArray(i.autoCaptionLangs)
+              ? i.autoCaptionLangs.filter((x): x is string => typeof x === 'string').slice(0, 64)
+              : undefined,
+            durationSec: typeof i.durationSec === 'number' ? i.durationSec : null
+          }))
+      : []
+    return queue.applyRule(clean, list)
+  })
+  ipcMain.handle('dovira:smart:setGeminiKey', (_e, key: unknown) => {
+    const value = typeof key === 'string' ? key.trim().slice(0, 256) : ''
+    storeSecret(settings, secretCrypto, GEMINI_KEY_KEYS, value)
+    return { set: value.length > 0 }
+  })
+  ipcMain.handle('dovira:smart:geminiKeyStatus', () => ({
+    set: loadSecret(settings, secretCrypto, GEMINI_KEY_KEYS).length > 0
+  }))
+  ipcMain.handle('dovira:downloads:verifyPublisher', (_e, id: unknown) =>
+    typeof id === 'string'
+      ? queue.verifyPublisher(id)
+      : { ok: false, outcome: 'not-found', publisherSha256: null, sha256: null }
+  )
+  ipcMain.handle('dovira:downloads:applyCleanRename', (_e, id: unknown) =>
+    typeof id === 'string' ? queue.applyCleanRename(id) : { ok: false, error: 'not-found' }
+  )
+  ipcMain.handle('dovira:downloads:undoCleanRename', (_e, id: unknown) =>
+    typeof id === 'string' ? queue.undoCleanRename(id) : { ok: false, error: 'not-found' }
+  )
+  ipcMain.handle('dovira:downloads:dismissRename', (_e, id: unknown) =>
+    typeof id === 'string' ? queue.dismissRenameSuggestion(id) : false
+  )
+  ipcMain.handle('dovira:downloads:acceptCategory', (_e, id: unknown) =>
+    typeof id === 'string' ? queue.acceptCategorySuggestion(id) : false
+  )
+  ipcMain.handle('dovira:downloads:dismissCategory', (_e, id: unknown) =>
+    typeof id === 'string' ? queue.dismissCategorySuggestion(id) : false
+  )
+  ipcMain.handle('dovira:rpc:status', () => deps.getRpcStatus())
+  ipcMain.handle('dovira:rpc:regenerate', () => deps.regenerateRpcToken())
   // AI Assistant (post-v1.0, v1.1.0): one question → structured answer.
   // Main re-validates the input; the question is capped at 500 chars.
   ipcMain.handle('dovira:assistant:ask', (_e, question: unknown) =>
@@ -381,14 +486,21 @@ export function registerIpc(deps: IpcDeps): void {
     }
     return result
   })
-  ipcMain.handle('dovira:settings:get', () => settings.get())
+  ipcMain.handle('dovira:settings:get', () => sanitizeSettings(settings.get()))
   ipcMain.handle('dovira:settings:set', (_e, patch: unknown) => {
     if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
-      return settings.get()
+      return sanitizeSettings(settings.get())
     }
-    const next = settings.update(patch as Partial<Settings>)
+    // v1.8: secret fields are write-only through their dedicated
+    // handlers — a settings patch must never wipe or set them.
+    const clean = { ...(patch as Record<string, unknown>) }
+    delete clean.geminiApiKey
+    delete clean.geminiApiKeyEncrypted
+    delete clean.rpcToken
+    delete clean.rpcTokenEncrypted
+    const next = settings.update(clean as Partial<Settings>)
     deps.onSettingsChanged(next)
-    return next
+    return sanitizeSettings(next)
   })
   // Phase 3: cookies file picker (Netscape cookies.txt).
   ipcMain.handle('dovira:pickCookiesFile', async () => {

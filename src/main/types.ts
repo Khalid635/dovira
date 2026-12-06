@@ -127,6 +127,37 @@ export interface DownloadInfo {
   /** Fastest connected peer's down/up speed (getPeers summary). */
   topPeerDownBps: number
   topPeerUpBps: number
+  /**
+   * v1.8: the source host is local (LAN/private IP/localhost or a
+   * user-listed local mirror host) — shows the Local badge and, when
+   * the exemption is on, does not count against the data budget.
+   * Persisted (DB migration v9).
+   */
+  isLocal: boolean
+  /** v1.8: publisher SHA-256 from the GitHub release (null = none known). */
+  publisherSha256: string | null
+  /**
+   * v1.8: publisher verification outcome — null = not checked / no
+   * digest published, true = file matches the publisher digest,
+   * false = MISMATCH (kept but flagged, never auto-deleted).
+   */
+  publisherVerified: boolean | null
+  /** v1.8: perceptual frame hash (hex) for video duplicate detection. */
+  frameHash: string | null
+  /** v1.8: id of a completed download this file perceptually duplicates. */
+  duplicateOfId: string | null
+  /** v1.8: filename before a clean-rename was applied (undo target). */
+  originalFilename: string | null
+  /** v1.8: clean-rename suggestion awaiting the user's Apply. */
+  suggestedName: string | null
+  /** v1.8: category suggestion awaiting the user's Accept. */
+  categorySuggested: DownloadCategory | null
+  /**
+   * Runtime only: the budget gate paused this download (monthly
+   * budget exhausted or night cap reached) — it auto-resumes when
+   * the gate opens. User-paused rows never carry this flag.
+   */
+  budgetPaused: boolean
 }
 
 /** v1.7: one file inside a torrent (aria2 1-based index). */
@@ -253,6 +284,138 @@ export interface Settings {
    * the point of the batch.
    */
   torrentStartImmediately: boolean
+  // ---------------------------------------------------------------
+  // v1.8 (Signature core): data-cost intelligence.
+  // ---------------------------------------------------------------
+  /** Taka per GB of mobile data. 0 = cost display off. */
+  dataRatePerGb: number
+  /** Monthly data budget in GB (metered bytes only). 0 = no budget. */
+  monthlyBudgetGb: number
+  /** Night-window scheduler: queue only runs inside the window. */
+  nightWindowEnabled: boolean
+  /** Window start "HH:MM" (local time). */
+  nightWindowStart: string
+  /** Window end "HH:MM" (local time, may be past midnight). */
+  nightWindowEnd: string
+  /** Per-night cap in GB inside the window. 0 = no cap. */
+  nightCapGb: number
+  /** Extra hostnames treated as local/BDIX (suffix match). */
+  localHosts: string[]
+  /** Local-route downloads don't count against budget/night cap. */
+  localExemptFromBudget: boolean
+  // ---------------------------------------------------------------
+  // v1.8: AI batch rules + post-download intelligence.
+  // ---------------------------------------------------------------
+  /** Natural-language rule input in the Add dialog (local parser). */
+  aiRulesEnabled: boolean
+  /**
+   * Refine rule parsing with a model when the local parser leaves
+   * text unparsed: the local model (Ollama/LM Studio) when enabled,
+   * else Gemini with the user's own key. Default OFF.
+   */
+  aiRulesUseModel: boolean
+  /** Gemini API key, safeStorage-encrypted (base64). Never logged. */
+  geminiApiKeyEncrypted: string
+  /** Gemini API key legacy plaintext (only when OS encryption unavailable). */
+  geminiApiKey: string
+  /** Apply the clean-rename automatically at completion (undo stays). */
+  autoRenameClean: boolean
+  /** Auto-verify GitHub release assets against the publisher digest. */
+  publisherVerify: boolean
+  // ---------------------------------------------------------------
+  // v1.8: RPC / CLI / webhook automation.
+  // ---------------------------------------------------------------
+  /** aria2-compatible JSON-RPC server (localhost). Default OFF. */
+  rpcEnabled: boolean
+  /** Bind the RPC server on the LAN too (0.0.0.0). Default OFF — warned. */
+  rpcLanEnabled: boolean
+  /** RPC token, safeStorage-encrypted (base64). Empty = not generated. */
+  rpcTokenEncrypted: string
+  /** RPC token legacy plaintext (only when OS encryption unavailable). */
+  rpcToken: string
+  /** POST a JSON event on download complete/fail. Default OFF. */
+  webhookEnabled: boolean
+  /** Webhook target URL (http/https). Empty = unset. */
+  webhookUrl: string
+}
+
+/** v1.8: data-budget state for the status strip + Settings meter. */
+export interface BudgetStatus {
+  /** Metered bytes downloaded in the current calendar month. */
+  monthBytes: number
+  /** Local-route bytes this month (shown separately, never budgeted). */
+  monthLocalBytes: number
+  /** Monthly budget in bytes (0 = no budget). */
+  budgetBytes: number
+  /** Night window configured + currently inside it. */
+  nightEnabled: boolean
+  inNightWindow: boolean
+  /** Metered bytes downloaded in the current night window. */
+  nightBytes: number
+  /** Per-night cap in bytes (0 = no cap). */
+  nightCapBytes: number
+  /** Why the gate is holding downloads right now, null = open. */
+  holdReason: 'outside-window' | 'budget-exhausted' | 'night-cap' | null
+  /** Bytes downloaded during the last finished night window. */
+  lastNightBytes: number
+  /** Estimated month cost in taka at the configured rate (0 = rate off). */
+  monthCostTaka: number
+}
+
+/** v1.8: one structured batch rule parsed from natural language. */
+export interface BatchRule {
+  /** Keep only this height (e.g. 720 for "only 720p"). */
+  exactHeight: number | null
+  maxHeight: number | null
+  minHeight: number | null
+  maxBytes: number | null
+  minBytes: number | null
+  /** Allowed container extensions (lowercase, no dot). Empty = any. */
+  formats: string[]
+  /** Container extensions to reject (lowercase, no dot). */
+  excludeFormats: string[]
+  /** Subtitle language wanted ('bn', 'en', '*' = any), null = no rule. */
+  subtitleLang: string | null
+  /** True when subtitles are required (not just preferred). */
+  requireSubtitles: boolean
+  /** Keep at most this many items. Null = no limit. */
+  maxCount: number | null
+  maxDurationSec: number | null
+  minDurationSec: number | null
+  audioOnly: boolean
+  videoOnly: boolean
+  /** Title must contain at least one (lowercase). Empty = no rule. */
+  includeKeywords: string[]
+  /** Title must contain none (lowercase). */
+  excludeKeywords: string[]
+  /** Rule fragments the parser could not understand (shown honestly). */
+  unparsed: string[]
+}
+
+/** v1.8: per-item verdict when a BatchRule is applied to a list. */
+export interface RuleVerdict {
+  id: string
+  match: boolean
+  /** i18n keys explaining exclusions (empty when matched). */
+  reasons: string[]
+}
+
+/** v1.8: RPC server status for Settings > Automation. */
+export interface RpcStatus {
+  running: boolean
+  port: number | null
+  /** The RPC token (shown so the user can configure tools). */
+  token: string
+  lanEnabled: boolean
+}
+
+/** v1.8: outcome of a publisher-digest verification. */
+export interface PublisherVerifyResult {
+  ok: boolean
+  /** 'verified' | 'mismatch' | 'no-digest' | 'not-github' | 'fetch-failed' | 'read-failed' */
+  outcome: string
+  publisherSha256: string | null
+  sha256: string | null
 }
 
 /** v1.6: yt-dlp impersonation support, shown in Settings > Engines. */

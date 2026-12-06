@@ -1,7 +1,15 @@
 import { useState } from 'react'
 import type { DownloadInfo } from '../../../main/types'
 import { useStore, useT } from '../store'
-import { formatBytes, formatEta, formatSpeed, formatTime, errorKey } from '../util/format'
+import {
+  dataCostTaka,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  formatTaka,
+  formatTime,
+  errorKey
+} from '../util/format'
 import { errorActionKey } from '../util/errorActions'
 import { speedGraphPolyline } from '../util/graph'
 import { percentOf } from '../util/pieces'
@@ -96,6 +104,14 @@ export default function DownloadCard({
   const isPreviewable = d.status === 'completed' && (d.kind === 'video' || d.kind === 'audio')
   const effLimit = d.speedLimitKBps > 0 ? d.speedLimitKBps : (settings?.speedLimitKBps ?? 0)
   const pct = percentOf(d.doneBytes, d.totalBytes)
+  // v1.8: estimated data cost (null = rate off). Local-route rows cost
+  // nothing when the budget exemption is on — the badge says Local.
+  const costBytes = d.totalBytes > 0 ? d.totalBytes : d.doneBytes
+  const cost =
+    d.isLocal && (settings?.localExemptFromBudget ?? true)
+      ? null
+      : dataCostTaka(costBytes, settings?.dataRatePerGb ?? 0)
+  const costText = cost !== null && costBytes > 0 ? `≈${formatTaka(cost)}` : null
 
   const handleRemove = (): void => {
     void remove(d.id, window.confirm(t('card.confirmDeleteFile')))
@@ -120,19 +136,26 @@ export default function DownloadCard({
           parts.push(`${formatBytes(d.doneBytes)} / ${formatBytes(d.totalBytes)}`)
         else parts.push(`${formatBytes(d.doneBytes)} · ${t('status.unknownSize')}`)
         if (d.connections > 0) parts.push(t('card.connections', { n: d.connections }))
+        if (costText) parts.push(costText)
         return parts.join(' · ')
       }
       case 'paused':
+        // v1.8: budget-held rows say so (they auto-resume).
+        if (d.budgetPaused)
+          return d.totalBytes > 0
+            ? `${t('card.budgetPaused')} · ${formatBytes(d.doneBytes)} / ${formatBytes(d.totalBytes)}`
+            : t('card.budgetPaused')
         return d.totalBytes > 0
           ? `${t('status.paused')} · ${formatBytes(d.doneBytes)} / ${formatBytes(d.totalBytes)}`
           : t('status.paused')
       case 'queued':
         // v1.6: a conflicted row waits for the user's choice.
         if (d.nameConflict) return t('error.nameConflict')
+        if (d.budgetPaused) return t('card.budgetPaused')
         return queuePosition ? t('status.waiting', { n: queuePosition }) : t('status.queued')
       case 'completed':
         return d.completedAt
-          ? `${t('status.completed')} · ${formatBytes(d.totalBytes || d.doneBytes)} · ${formatTime(d.completedAt)}`
+          ? `${t('status.completed')} · ${formatBytes(d.totalBytes || d.doneBytes)} · ${formatTime(d.completedAt)}${costText ? ` · ${costText}` : ''}`
           : t('status.completed')
       case 'failed': {
         // v1.6: failure + the suggested next step, right on the card.
@@ -226,6 +249,26 @@ export default function DownloadCard({
           {d.sha256 && (
             <span className="badge badge-completed" title={t('card.verified')}>
               <IconShield size={11} />
+            </span>
+          )}
+          {d.isLocal && (
+            <span className="badge badge-local" title={t('card.localHint')}>
+              {t('card.local')}
+            </span>
+          )}
+          {d.publisherVerified === true && (
+            <span className="badge badge-publisher" title={t('card.publisherVerifiedHint')}>
+              <IconShield size={11} /> {t('card.publisherVerified')}
+            </span>
+          )}
+          {d.publisherVerified === false && (
+            <span className="badge badge-mismatch" title={t('card.publisherMismatchHint')}>
+              {t('card.publisherMismatch')}
+            </span>
+          )}
+          {d.budgetPaused && (
+            <span className="badge badge-budget" title={t('card.budgetPausedHint')}>
+              {t('card.budgetPaused')}
             </span>
           )}
         </div>

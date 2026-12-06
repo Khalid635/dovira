@@ -1,6 +1,6 @@
-import { app, shell, BrowserWindow, dialog, session } from 'electron'
+import { app, shell, BrowserWindow, dialog, safeStorage, session } from 'electron'
 import { join, dirname } from 'node:path'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import { DoviraDb } from './db.ts'
@@ -19,6 +19,10 @@ import { TrayManager } from './tray.ts'
 import { ClipboardWatcher } from './clipboard.ts'
 import { registerIpc } from './ipc.ts'
 import { LocalApiServer } from './localApi.ts'
+import { RpcServer } from './rpcServer.ts'
+import { loadOrCreateRpcToken, regenerateRpcToken } from './secretStore.ts'
+import type { TokenCrypto } from './tokenStore.ts'
+import type { RpcStatus } from './types.ts'
 import { SubscriptionManager } from './smart/subscriptions.ts'
 import {
   findBinary,
@@ -52,6 +56,81 @@ let tray: TrayManager | null = null
 let clipboardWatcher: ClipboardWatcher | null = null
 /** Phase 5: Local API for the browser extension (127.0.0.1 + token). */
 let localApi: LocalApiServer | null = null
+/** v1.8: aria2-compatible JSON-RPC server (off unless enabled). */
+let rpcServer: RpcServer | null = null
+let rpcUserData = ''
+
+/** safeStorage adapter (DPAPI on Windows) — same shape as localApi's. */
+function makeTokenCrypto(): TokenCrypto {
+  return {
+    isAvailable: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (plain: string) => {
+      const buf = safeStorage.encryptString(plain)
+      if (!buf || buf.length === 0) throw new Error('safeStorage encryption failed')
+      return buf.toString('base64')
+    },
+    decrypt: (ciphertext: string) => {
+      const plain = safeStorage.decryptString(Buffer.from(ciphertext, 'base64'))
+      if (!plain) throw new Error('safeStorage decryption failed')
+      return plain
+    }
+  }
+}
+
+/**
+ * v1.8: start/stop the RPC server to match Settings. Writes the
+ * discovery file (rpc.json in userData) the CLI reads; removes it
+ * when the server stops so a stale file never points at a dead port.
+ */
+async function syncRpcServer(s: Settings): Promise<void> {
+  if (!settingsManager || !queue) return
+  const discoveryPath = join(rpcUserData, 'rpc.json')
+  if (!s.rpcEnabled) {
+    if (rpcServer) {
+      await rpcServer.stop()
+      rpcServer = null
+      logMain('info', 'rpc: server stopped (disabled in Settings)')
+    }
+    try {
+      rmSync(discoveryPath, { force: true })
+    } catch {
+      // Stale discovery file is harmless — the CLI fails to connect.
+    }
+    return
+  }
+  const token = loadOrCreateRpcToken(settingsManager, makeTokenCrypto())
+  const host = s.rpcLanEnabled ? '0.0.0.0' : '127.0.0.1'
+  if (!rpcServer) {
+    rpcServer = new RpcServer({ queue: queue.rpcPort(), token, version: app.getVersion() })
+  } else {
+    rpcServer.setToken(token)
+  }
+  try {
+    const port = await rpcServer.start(17541, host)
+    writeFileSync(
+      discoveryPath,
+      JSON.stringify({ port, token, host: s.rpcLanEnabled ? 'lan' : '127.0.0.1' }, null, 2),
+      { mode: 0o600 }
+    )
+    logMain('info', `rpc: listening on ${host}:${port} (token auth on)`)
+  } catch (err) {
+    logMain('error', `rpc: could not start — ${(err as Error).message}`)
+  }
+}
+
+/** v1.8: RPC status for Settings > Automation. */
+function rpcStatus(): RpcStatus {
+  const s = settingsManager?.get()
+  return {
+    running: rpcServer?.running ?? false,
+    port: rpcServer?.port ?? null,
+    token:
+      s?.rpcEnabled && settingsManager
+        ? loadOrCreateRpcToken(settingsManager, makeTokenCrypto())
+        : '',
+    lanEnabled: s?.rpcLanEnabled ?? false
+  }
+}
 /** Phase 6: app auto-update (electron-updater + GitHub Releases). */
 let updater: AppUpdater | null = null
 /** Last engine auto-update attempt this session (startup check or self-heal) — shown in Diagnostics, null until the first attempt. */
@@ -106,6 +185,8 @@ function applyRuntimeSettings(s: Settings): void {
   // is a no-op when nothing is downloading, so calling it on every
   // settings change is cheap.
   if (queue) void queue.applySpeedLimits()
+  // v1.8: RPC server follows its Settings toggles (start/stop/bind).
+  void syncRpcServer(s)
 }
 
 function createWindow(): void {
@@ -509,6 +590,9 @@ app.whenReady().then(() => {
     )
   )
   queue = new QueueManager(db, settings, aria2, ytdlp)
+  // v1.8: the queue reads the Gemini key through safeStorage.
+  queue.setTokenCrypto(makeTokenCrypto())
+  rpcUserData = userData
   // Fix 2(a): resume rows left 'queued' by a previous session. The
   // constructor deliberately never pumps (tests construct a second
   // manager over seeded rows), so this one explicit call does it.
@@ -654,7 +738,15 @@ app.whenReady().then(() => {
     subscriptions,
     onSettingsChanged: (s) => applyRuntimeSettings(s),
     getLastEngineAutoUpdate: () => lastEngineAutoUpdate,
-    getImpersonateStatus
+    getImpersonateStatus,
+    // v1.8: RPC status + token regeneration for Settings > Automation.
+    getRpcStatus: () => rpcStatus(),
+    regenerateRpcToken: () => {
+      const token = regenerateRpcToken(settings, makeTokenCrypto())
+      rpcServer?.setToken(token)
+      void syncRpcServer(settings.get())
+      return rpcStatus()
+    }
   })
 
   // Next-level: subscription polling — first check 60s after startup,
@@ -736,6 +828,11 @@ app.on('before-quit', () => {
   }
   try {
     localApi?.stop()
+  } catch {
+    // Never block quitting on cleanup.
+  }
+  try {
+    void rpcServer?.stop()
   } catch {
     // Never block quitting on cleanup.
   }

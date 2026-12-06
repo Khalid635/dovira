@@ -2,6 +2,24 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
+## [1.8.0] - Unreleased
+
+### Added
+
+- Data-cost intelligence: set your data price (taka per GB) and every download shows its estimated cost. A monthly data budget pauses metered downloads when it runs out; the status strip and Settings > Data & Budget show a live meter with this month's spend.
+- Night window: downloads can be restricted to a nightly window (e.g. 02:00-06:00) with a per-night cap — they pause outside the window and resume automatically. A morning summary shows last night's usage.
+- Local-route awareness: downloads from LAN/private addresses or your own BDIX/local host list get a Local badge, cost nothing, and (by default) never count against the budget or night cap.
+- AI selection rules: in the Add dialog's batch and playlist lists, type a rule like "only 720p, under 2 GB, Bangla subtitles if available" (Bangla works too: "শুধু ৭২০পি, ২ জিবি-এর বেশি না") and DOVIRA ticks the matching items, showing why each excluded item was dropped. The parser is fully offline; an optional model refinement (local Ollama/LM Studio or your own Gemini key) can fill gaps but can only add constraints, never loosen them.
+- Publisher verification: GitHub release assets are checked against the SHA-256 digest the publisher published — matching files get a "Publisher-verified" badge; a mismatch is flagged loudly and the file is kept, never deleted. Releases without a digest say so honestly.
+- Clean rename: release-style names (Movie.Name.2024.1080p.WEB-DL.x264-[site].mkv) get a readable suggestion (Movie Name (2024) [1080p].mkv) with Apply/Undo in the drawer, or automatic renaming if you turn it on.
+- Content-aware duplicates: completed videos get a perceptual frame hash, so the same video at another resolution is flagged as duplicate content even when the bytes differ.
+- Category suggestions: after a download finishes, DOVIRA suggests a category from the filename/content and offers one-click Accept in the drawer.
+- RPC + CLI automation: an aria2-compatible JSON-RPC server (localhost, token-authenticated, rate-limited; LAN access is an explicit opt-in with a warning), a `dovira` CLI (add/list/status/wait/pause/resume/remove), and a completion webhook for n8n-style flows. See Settings > Automation.
+
+### Changed
+
+- Database migration v9 adds the per-day data-usage ledger and the v1.8 download fields (local route, publisher digest, frame hash, rename/category suggestions).
+
 ## [1.7.0] - Unreleased
 
 ### Added

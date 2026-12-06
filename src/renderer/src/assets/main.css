@@ -335,6 +335,57 @@ select.input {
   color: var(--danger);
 }
 
+/* v1.8: local-route, publisher-verified, budget-held badges. */
+.badge-local {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+}
+
+.badge-publisher {
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+  color: var(--success);
+}
+
+.badge-mismatch {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
+}
+
+.badge-budget {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--warning);
+}
+
+/* v1.8: budget meter in the status strip + Settings. */
+.budget-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.budget-meter-track {
+  width: 110px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.budget-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
+.budget-meter-fill.budget-meter-high {
+  background: var(--warning);
+}
+
+.budget-meter-fill.budget-meter-full {
+  background: var(--danger);
+}
+
 .nav-item {
   display: flex;
   width: 100%;

@@ -6,6 +6,7 @@ files:
   - '!**/.vscode/*'
   - '!src/*'
   - '!extension/**'
+  - '!cli/**'
   - '!resources/setup-guide.mp4'
   - '!electron.vite.config.{js,ts,mjs,cjs}'
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
@@ -22,6 +23,10 @@ extraResources:
 # <install dir>\resources\setup-guide.mp4
   - from: resources/setup-guide.mp4
     to: setup-guide.mp4
+# v1.8: the CLI ships as real files so users can run it with node:
+# <install dir>\resources\cli\dovira.cmd
+  - from: cli
+    to: cli
 asarUnpack:
   - resources/**
 win:

@@ -1,9 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { AssistantAnswer } from '../main/smart/assistant.ts'
+import type { RuleItem } from '../main/smart/batchRules.ts'
 import type {
   AddOptions,
   AppInfo,
   AppUpdateState,
+  BatchRule,
+  BudgetStatus,
   DiagnosticsResult,
   DownloadInfo,
   EngineInfo,
@@ -15,7 +18,10 @@ import type {
   PlainFileInfo,
   PlaylistInfo,
   ProgressEvent,
+  PublisherVerifyResult,
   RelinkResult,
+  RpcStatus,
+  RuleVerdict,
   SchedulerCountdown,
   SchedulerStatus,
   Settings,
@@ -116,6 +122,21 @@ export interface DoviraAPI {
   cancelTorrentSelection(id: string): Promise<boolean>
   reopenTorrentSelection(id: string): Promise<boolean>
   impersonateStatus(): Promise<ImpersonateStatus>
+  // v1.8 (Signature core): data budget, AI batch rules, publisher
+  // verification, clean rename, category suggestion, RPC.
+  budgetStatus(): Promise<BudgetStatus>
+  parseRule(text: string): Promise<BatchRule>
+  applyRule(rule: BatchRule, items: RuleItem[]): Promise<RuleVerdict[]>
+  setGeminiKey(key: string): Promise<{ set: boolean }>
+  geminiKeyStatus(): Promise<{ set: boolean }>
+  verifyPublisher(id: string): Promise<PublisherVerifyResult>
+  applyCleanRename(id: string): Promise<{ ok: boolean; name?: string; error?: string }>
+  undoCleanRename(id: string): Promise<{ ok: boolean; error?: string }>
+  dismissRename(id: string): Promise<boolean>
+  acceptCategory(id: string): Promise<boolean>
+  dismissCategory(id: string): Promise<boolean>
+  rpcStatus(): Promise<RpcStatus>
+  regenerateRpcToken(): Promise<RpcStatus>
   // Phase 7 (v1.0): Smart features.
   smartCategorize(input: {
     filename: string
@@ -267,6 +288,21 @@ const api: DoviraAPI = {
   reopenTorrentSelection: (id: string) =>
     ipcRenderer.invoke('dovira:downloads:reopenTorrentSelection', id),
   impersonateStatus: () => ipcRenderer.invoke('dovira:engines:impersonate'),
+  // v1.8 (Signature core).
+  budgetStatus: () => ipcRenderer.invoke('dovira:budget:status'),
+  parseRule: (text: string) => ipcRenderer.invoke('dovira:smart:parseRule', text),
+  applyRule: (rule: BatchRule, items: RuleItem[]) =>
+    ipcRenderer.invoke('dovira:smart:applyRule', rule, items),
+  setGeminiKey: (key: string) => ipcRenderer.invoke('dovira:smart:setGeminiKey', key),
+  geminiKeyStatus: () => ipcRenderer.invoke('dovira:smart:geminiKeyStatus'),
+  verifyPublisher: (id: string) => ipcRenderer.invoke('dovira:downloads:verifyPublisher', id),
+  applyCleanRename: (id: string) => ipcRenderer.invoke('dovira:downloads:applyCleanRename', id),
+  undoCleanRename: (id: string) => ipcRenderer.invoke('dovira:downloads:undoCleanRename', id),
+  dismissRename: (id: string) => ipcRenderer.invoke('dovira:downloads:dismissRename', id),
+  acceptCategory: (id: string) => ipcRenderer.invoke('dovira:downloads:acceptCategory', id),
+  dismissCategory: (id: string) => ipcRenderer.invoke('dovira:downloads:dismissCategory', id),
+  rpcStatus: () => ipcRenderer.invoke('dovira:rpc:status'),
+  regenerateRpcToken: () => ipcRenderer.invoke('dovira:rpc:regenerate'),
   // Phase 7 (v1.0): Smart features.
   smartCategorize: (input) => ipcRenderer.invoke('dovira:smart:categorize', input),
   smartSuggestName: (input) => ipcRenderer.invoke('dovira:smart:suggestName', input),

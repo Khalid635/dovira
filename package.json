@@ -1,6 +1,6 @@
 {
   "name": "dovira",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "desktopName": "dovira",
   "description": "DOVIRA \u2014 Download Smarter. Go Further. Open-source AI download manager.",
   "main": "./out/main/index.js",

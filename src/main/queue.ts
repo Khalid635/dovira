@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { app } from 'electron'
 import {
   existsSync,
@@ -73,10 +73,40 @@ import {
   raceMirrors,
   stripAuthHeaders
 } from './smart/mirrors.ts'
-import { diskFreeBytes } from './util/paths.ts'
+import { diskFreeBytes, findBinary } from './util/paths.ts'
 import { logMain } from './logger.ts'
+import {
+  budgetHoldReason,
+  dayKey,
+  estimateCostTaka,
+  gbToBytes,
+  isLocalHost,
+  monthKey,
+  nightWindowState
+} from './smart/dataCost.ts'
+import {
+  applyBatchRule,
+  parseBatchRule,
+  type RuleItem
+} from './smart/batchRules.ts'
+import { refineRuleWithModel } from './smart/ruleModel.ts'
+import { cleanReleaseName } from './smart/renameClean.ts'
+import { computeFrameHash } from './smart/frameHash.ts'
+import { isDuplicateContent } from './smart/perceptual.ts'
+import {
+  parseGithubReleaseUrl,
+  parseReleaseAssets,
+  publisherSha256,
+  releaseApiUrl
+} from './util/githubDigest.ts'
+import { buildWebhookEvent, sendWebhook } from './webhook.ts'
+import { GEMINI_KEY_KEYS, loadSecret } from './secretStore.ts'
+import type { TokenCrypto } from './tokenStore.ts'
+import type { RpcAddOptions, RpcQueuePort, RpcStatusShape } from './rpcServer.ts'
 import type {
   AddOptions,
+  BatchRule,
+  BudgetStatus,
   DownloadCategory,
   DownloadInfo,
   DownloadKind,
@@ -85,7 +115,9 @@ import type {
   NameConflictChoice,
   PlainFileInfo,
   ProgressEvent,
+  PublisherVerifyResult,
   RelinkResult,
+  RuleVerdict,
   StatusEvent,
   ToastEvent,
   TorrentPriority
@@ -285,6 +317,32 @@ function torrentSelectionJson(d: DownloadInfo): string {
   return JSON.stringify(torrentSelectionOf(d))
 }
 
+/** v1.8: Signature-core defaults for a fresh DownloadInfo row. */
+function freshSignature(): Pick<
+  DownloadInfo,
+  | 'isLocal'
+  | 'publisherSha256'
+  | 'publisherVerified'
+  | 'frameHash'
+  | 'duplicateOfId'
+  | 'originalFilename'
+  | 'suggestedName'
+  | 'categorySuggested'
+  | 'budgetPaused'
+> {
+  return {
+    isLocal: false,
+    publisherSha256: null,
+    publisherVerified: null,
+    frameHash: null,
+    duplicateOfId: null,
+    originalFilename: null,
+    suggestedName: null,
+    categorySuggested: null,
+    budgetPaused: false
+  }
+}
+
 /** v1.6: resilience defaults for a fresh DownloadInfo row. */
 function freshResilience(): Pick<
   DownloadInfo,
@@ -382,6 +440,25 @@ export class QueueManager extends EventEmitter {
    * re-sends without them, like the per-link headers above.
    */
   private extMirrorUrls = new Map<string, string[]>()
+  // ---------------------------------------------------------------
+  // v1.8 (Signature core): data-budget machinery.
+  // ---------------------------------------------------------------
+  /** Last doneBytes seen per download (usage-delta accounting). */
+  private usageSeen = new Map<string, number>()
+  /** Bytes not yet flushed to the data_usage ledger. */
+  private pendingUsage = { bytes: 0, localBytes: 0 }
+  /** Current night-window usage bucket (persisted in the settings table). */
+  private nightBucket = { windowKey: '', bytes: 0, localBytes: 0 }
+  /** Metered bytes of the last finished night window (morning summary). */
+  private lastNightBytes = 0
+  /** Rows the user explicitly resumed — the budget gate leaves them alone. */
+  private gateOverrides = new Set<string>()
+  private budgetTimer: ReturnType<typeof setInterval> | null = null
+  private lastBudgetFlushAt = 0
+  /** safeStorage adapter for the Gemini key (set by index.ts). */
+  private tokenCrypto: TokenCrypto | null = null
+  /** GitHub release digest cache: apiUrl -> assets (per app run). */
+  private publisherCache = new Map<string, { name: string; digest: string | null }[]>()
 
   // No parameter properties — Node's strip-only test runner cannot
   // parse them; explicit fields instead.
@@ -421,6 +498,287 @@ export class QueueManager extends EventEmitter {
     if (this.aria2) {
       this.aria2.onUnexpectedExit = () => void this.handleAria2Death()
     }
+    // v1.8: restore the night-window usage bucket (budget gate state
+    // must survive restarts mid-window) + usage baselines.
+    try {
+      const raw = db.getSetting('v18NightBucket')
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          windowKey?: string
+          bytes?: number
+          localBytes?: number
+          lastNightBytes?: number
+        }
+        this.nightBucket = {
+          windowKey: parsed.windowKey ?? '',
+          bytes: parsed.bytes ?? 0,
+          localBytes: parsed.localBytes ?? 0
+        }
+        this.lastNightBytes = parsed.lastNightBytes ?? 0
+      }
+    } catch {
+      // A corrupt bucket just restarts night accounting — never fatal.
+    }
+    for (const d of this.downloads.values()) this.usageSeen.set(d.id, d.doneBytes)
+    // v1.8: budget tick — usage accounting + gate enforcement every
+    // 5s. unref() so it never keeps a test process alive.
+    this.budgetTimer = setInterval(() => void this.budgetTick(), 5000)
+    this.budgetTimer.unref?.()
+  }
+
+  /** v1.8: index.ts hands over the safeStorage adapter (Gemini key). */
+  setTokenCrypto(crypto: TokenCrypto): void {
+    this.tokenCrypto = crypto
+  }
+
+  /** v1.8: is this URL served over a local route (LAN/BDIX mirror)? */
+  computeIsLocal(url: string): boolean {
+    try {
+      const host = new URL(url).hostname
+      return isLocalHost(host, this.settings.get().localHosts)
+    } catch {
+      return false
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // v1.8 (Signature core): data budget + night window.
+  //
+  // Accounting: every 5s the budget tick diffs each download's
+  // doneBytes against the last seen value; positive deltas are data
+  // that actually crossed the wire. Local-route bytes go to the
+  // local bucket; metered bytes to the main bucket. Deltas flush to
+  // the data_usage ledger (per local day) every ~10s and on status
+  // changes. The night bucket counts only bytes recorded WHILE
+  // inside the window, keyed by the window's start day.
+  //
+  // Gate: pump() never starts a metered download while the gate
+  // holds (outside window / budget exhausted / night cap). Active
+  // metered downloads are paused by the tick with budgetPaused=true
+  // and auto-resume when the gate opens. An explicit user resume
+  // (or RPC unpause) overrides the gate for that row until it
+  // finishes or is paused again. Local downloads skip the gate
+  // entirely when the exemption is on.
+  // ---------------------------------------------------------------
+
+  /** Metered bytes for gate math, honoring the local exemption. */
+  private meteredMonthBytes(): number {
+    const s = this.settings.get()
+    const u = this.db.usageForMonth(monthKey(new Date()))
+    const pending = s.localExemptFromBudget
+      ? this.pendingUsage.bytes
+      : this.pendingUsage.bytes + this.pendingUsage.localBytes
+    return (s.localExemptFromBudget ? u.bytes : u.bytes + u.localBytes) + pending
+  }
+
+  private meteredNightBytes(): number {
+    const s = this.settings.get()
+    return s.localExemptFromBudget
+      ? this.nightBucket.bytes
+      : this.nightBucket.bytes + this.nightBucket.localBytes
+  }
+
+  /** Why the gate holds metered downloads right now (null = open). */
+  private gateHoldReason(): 'outside-window' | 'budget-exhausted' | 'night-cap' | null {
+    const s = this.settings.get()
+    const budgetBytes = gbToBytes(s.monthlyBudgetGb)
+    if (!s.nightWindowEnabled && budgetBytes <= 0) return null
+    const win = nightWindowState(new Date(), {
+      start: s.nightWindowStart,
+      end: s.nightWindowEnd
+    })
+    return budgetHoldReason({
+      budgetBytes,
+      monthBytes: this.meteredMonthBytes(),
+      nightEnabled: s.nightWindowEnabled,
+      inNightWindow: win.inside,
+      nightCapBytes: gbToBytes(s.nightCapGb),
+      nightBytes: this.meteredNightBytes()
+    })
+  }
+
+  /** May this row start/continue under the budget gate? */
+  private gateAllows(d: DownloadInfo): boolean {
+    const s = this.settings.get()
+    if (d.isLocal && s.localExemptFromBudget) return true
+    if (this.gateOverrides.has(d.id)) return true
+    return this.gateHoldReason() === null
+  }
+
+  /** v1.8: budget state for the status strip + Settings meter. */
+  budgetStatus(): BudgetStatus {
+    const s = this.settings.get()
+    const month = this.db.usageForMonth(monthKey(new Date()))
+    const win = nightWindowState(new Date(), {
+      start: s.nightWindowStart,
+      end: s.nightWindowEnd
+    })
+    // Effective metered bytes (exemption-aware) — the meter must
+    // agree with the gate: with the exemption off, local bytes count.
+    const monthBytes = this.meteredMonthBytes()
+    return {
+      monthBytes,
+      monthLocalBytes: month.localBytes + this.pendingUsage.localBytes,
+      budgetBytes: gbToBytes(s.monthlyBudgetGb),
+      nightEnabled: s.nightWindowEnabled,
+      inNightWindow: win.inside,
+      nightBytes: this.meteredNightBytes(),
+      nightCapBytes: gbToBytes(s.nightCapGb),
+      holdReason: this.gateHoldReason(),
+      lastNightBytes: this.lastNightBytes,
+      monthCostTaka: estimateCostTaka(monthBytes, s.dataRatePerGb)
+    }
+  }
+
+  private persistNightBucket(): void {
+    try {
+      this.db.setSetting(
+        'v18NightBucket',
+        JSON.stringify({ ...this.nightBucket, lastNightBytes: this.lastNightBytes })
+      )
+    } catch {
+      // Ledger persistence is best-effort; in-memory state still gates.
+    }
+  }
+
+  /** Flush pending usage deltas to the ledger. */
+  private flushUsage(): void {
+    const { bytes, localBytes } = this.pendingUsage
+    if (bytes <= 0 && localBytes <= 0) return
+    this.pendingUsage = { bytes: 0, localBytes: 0 }
+    this.lastBudgetFlushAt = Date.now()
+    try {
+      this.db.addUsage(dayKey(new Date()), bytes, localBytes)
+    } catch {
+      // A failed flush loses at most a few seconds of accounting.
+    }
+    this.persistNightBucket()
+  }
+
+  /**
+   * The 5s budget tick: account progress deltas, roll the night
+   * bucket at window boundaries, pause active metered downloads the
+   * gate now holds, and release budget-paused rows when it opens.
+   */
+  private async budgetTick(): Promise<void> {
+    if (this.shutDown) return
+    const s = this.settings.get()
+    const now = new Date()
+    const win = nightWindowState(now, { start: s.nightWindowStart, end: s.nightWindowEnd })
+    // Roll the night bucket when a new window instance begins.
+    if (s.nightWindowEnabled && win.inside && this.nightBucket.windowKey !== win.windowKey) {
+      if (this.nightBucket.windowKey) {
+        this.lastNightBytes = this.meteredNightBytes()
+      }
+      this.nightBucket = { windowKey: win.windowKey, bytes: 0, localBytes: 0 }
+      this.persistNightBucket()
+    }
+    // Account progress deltas.
+    for (const d of this.downloads.values()) {
+      const seen = this.usageSeen.get(d.id) ?? d.doneBytes
+      const delta = d.doneBytes - seen
+      if (delta > 0) {
+        if (d.isLocal) {
+          this.pendingUsage.localBytes += delta
+          if (win.inside) this.nightBucket.localBytes += delta
+        } else {
+          this.pendingUsage.bytes += delta
+          if (win.inside) this.nightBucket.bytes += delta
+        }
+      }
+      this.usageSeen.set(d.id, d.doneBytes)
+    }
+    if (Date.now() - this.lastBudgetFlushAt >= 10_000) this.flushUsage()
+    // Gate enforcement.
+    const hold = this.gateHoldReason()
+    if (hold !== null) {
+      for (const d of [...this.downloads.values()]) {
+        if (d.status !== 'downloading') continue
+        if (d.isLocal && s.localExemptFromBudget) continue
+        if (this.gateOverrides.has(d.id)) continue
+        d.budgetPaused = true
+        logMain('info', `budget gate (${hold}) pausing ${d.filename}`)
+        await this.pauseInternal(d.id)
+        this.emitStatus(d.id)
+      }
+    } else {
+      let released = false
+      for (const d of this.downloads.values()) {
+        if (d.budgetPaused && d.status === 'paused') {
+          d.budgetPaused = false
+          d.status = 'queued'
+          this.db.updateDownload(d.id, { status: 'queued' })
+          this.emitStatus(d.id)
+          released = true
+        }
+      }
+      // Rows queued while the gate held (never started) must also
+      // start when it opens — e.g. the user widened the night
+      // window in Settings. pump() self-limits on slots.
+      const hasQueued = [...this.downloads.values()].some((d) => d.status === 'queued')
+      if (released || hasQueued) void this.pump()
+    }
+  }
+
+  /**
+   * Pause without the user-intent side effects (budget gate + RPC
+   * pauseAll). The public pause() clears budgetPaused/override —
+   * this one does not, so the gate can release the row later.
+   */
+  private async pauseInternal(id: string): Promise<boolean> {
+    const d = this.downloads.get(id)
+    if (!d) return false
+    if (d.engine === 'ytdlp' || this.isFallbackRow(d)) {
+      if (d.status !== 'downloading' && d.status !== 'processing') return false
+      const entry = this.active.get(id)
+      if (entry?.ytdlpJob) {
+        entry.ytdlpJob.kill()
+        this.active.delete(id)
+      }
+      const parts = ytdlpPartFiles(d.savePath)
+      const prev = parseYtDlpState(d.ytdlpState) ?? {}
+      const state: YtDlpState = {
+        ...prev,
+        partExists: parts.length > 0,
+        ytdlExists: existsSync(`${d.savePath}.ytdl`),
+        lastArgs: this.ytDlpArgs.get(id) ?? prev.lastArgs
+      }
+      d.status = 'paused'
+      d.speedBps = 0
+      d.etaSeconds = null
+      d.ytdlpState = JSON.stringify(state)
+      this.db.updateDownload(id, {
+        status: 'paused',
+        doneBytes: d.doneBytes,
+        totalBytes: d.totalBytes,
+        ytdlpState: d.ytdlpState
+      })
+      this.emitStatus(id)
+      return true
+    }
+    if (d.status !== 'downloading') return false
+    const entry = this.active.get(id)
+    if (entry?.gid) {
+      const aria2 = this.aria2
+      if (aria2) {
+        try {
+          await aria2.pause(entry.gid)
+        } catch {
+          // Stale gid — local state still wins.
+        }
+      }
+      this.active.delete(id)
+    }
+    d.status = 'paused'
+    d.speedBps = 0
+    d.etaSeconds = null
+    this.db.updateDownload(id, {
+      status: 'paused',
+      doneBytes: d.doneBytes,
+      totalBytes: d.totalBytes
+    })
+    this.emitStatus(id)
+    return true
   }
 
   /**
@@ -697,6 +1055,8 @@ export class QueueManager extends EventEmitter {
     const resumed = !restart && d.doneBytes > 0 && existsSync(d.savePath)
     d.url = probe.finalUrl || target
     d.site = parsed.hostname
+    // v1.8: the new link may route differently (local vs metered).
+    d.isLocal = this.computeIsLocal(d.url)
     if (probe.size !== null && probe.size > 0) d.totalBytes = probe.size
     d.status = 'queued'
     d.errorCode = null
@@ -708,6 +1068,7 @@ export class QueueManager extends EventEmitter {
     this.db.updateDownload(id, {
       url: d.url,
       site: d.site,
+      isLocal: d.isLocal,
       status: 'queued',
       totalBytes: d.totalBytes,
       doneBytes: d.doneBytes,
@@ -1295,6 +1656,14 @@ export class QueueManager extends EventEmitter {
     if (this.ytdlp) {
       try {
         const info = await this.ytdlp.fetchInfo(effective, netOverride)
+        // v1.8: yt-dlp's generic extractor "succeeds" on direct-file
+        // URLs with zero formats and no size — that is a plain file,
+        // not media. Route it to the plain-file probe so the dialog
+        // (and the AI rule's size judging) sees the real size/kind.
+        if (info && Array.isArray(info.formats) && info.formats.length === 0) {
+          const pf = await this.headPlainFile(effective)
+          if (pf) return cacheOk(withUw({ ok: true, plainFile: pf }))
+        }
         return cacheOk(withUw({ ok: true, info }))
       } catch (err) {
         const code = err instanceof YtDlpError ? err.code : 'unknown'
@@ -1345,7 +1714,15 @@ export class QueueManager extends EventEmitter {
   async add(
     url: string,
     saveDir?: string,
-    opts?: { skipDuplicateCheck?: boolean; mirrors?: string[]; category?: string | null }
+    opts?: {
+      skipDuplicateCheck?: boolean
+      mirrors?: string[]
+      category?: string | null
+      /** v1.8: explicit filename (RPC `out` option). */
+      filename?: string
+      /** v1.8: per-download connections (RPC split option). */
+      connections?: number
+    }
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
     // v1.6: unwrap wrappers/shorteners/base64 schemes first — the
     // stored URL (and everything downstream) is the real target.
@@ -1442,6 +1819,8 @@ export class QueueManager extends EventEmitter {
       dir = organized.dir
       category = organized.category
     }
+    // v1.8: an explicit filename (RPC `out`) wins over the derived one.
+    if (opts?.filename) filename = sanitizeFilename(opts.filename)
     // Issue #2: the duplicate panel's Re-download / Keep both pass
     // skipDuplicateCheck through (videos already had it via addWithOptions).
     if (s.smartDuplicates && !opts?.skipDuplicateCheck) {
@@ -1505,8 +1884,10 @@ export class QueueManager extends EventEmitter {
       conflictExistingAt: conflict?.at ?? null,
       conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail(),
-      ...freshTorrent()
+      ...freshTorrent(),
+      ...freshSignature()
     }
+    info.isLocal = this.computeIsLocal(info.url)
     this.db.insertDownload({
       id: info.id,
       url: info.url,
@@ -1521,12 +1902,18 @@ export class QueueManager extends EventEmitter {
       createdAt: info.createdAt,
       sortOrder: info.sortOrder,
       engine: 'aria2',
-      nameConflict: info.nameConflict
+      nameConflict: info.nameConflict,
+      isLocal: info.isLocal
     })
     this.downloads.set(id, info)
     // Next-level: mirrors ride along to startDownload (aria2.addUris).
     if (opts?.mirrors && opts.mirrors.length > 0) {
       this.extMirrorUrls.set(id, opts.mirrors)
+    }
+    // v1.8: RPC split/max-connection-per-server -> per-task tuner.
+    if (opts?.connections && opts.connections > 0) {
+      info.connectionsOverride = Math.min(32, opts.connections)
+      this.db.updateDownload(id, { connectionsOverride: info.connectionsOverride })
     }
     this.emitStatus(id)
     if (conflict) this.emitToast({ key: 'toast.nameConflict', params: { filename: info.filename } })
@@ -1702,8 +2089,10 @@ export class QueueManager extends EventEmitter {
       conflictExistingAt: conflict?.at ?? null,
       conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail(),
-      ...freshTorrent()
+      ...freshTorrent(),
+      ...freshSignature()
     }
+    info.isLocal = this.computeIsLocal(info.url)
     this.db.insertDownload({
       id: info.id,
       url: info.url,
@@ -1722,6 +2111,7 @@ export class QueueManager extends EventEmitter {
       sortOrder: info.sortOrder,
       engine: 'ytdlp',
       nameConflict: info.nameConflict,
+      isLocal: info.isLocal,
       // Phase 7: remote_id = "<extractor>:<videoId>" (duplicate detection).
       remoteId: opts.videoId && opts.extractor ? `${opts.extractor}:${opts.videoId}` : null,
       formatId: opts.formatId,
@@ -1821,8 +2211,10 @@ export class QueueManager extends EventEmitter {
       conflictExistingAt: conflict?.at ?? null,
       conflictOwnedLive: conflict?.ownedLive ?? false,
       ...freshEngineDetail(),
-      ...freshTorrent()
+      ...freshTorrent(),
+      ...freshSignature()
     }
+    info.isLocal = this.computeIsLocal(info.url)
     this.db.insertDownload({
       id: info.id,
       url: info.url,
@@ -1840,6 +2232,7 @@ export class QueueManager extends EventEmitter {
       sortOrder: info.sortOrder,
       engine: 'ytdlp',
       nameConflict: info.nameConflict,
+      isLocal: info.isLocal,
       formatId: null,
       formatString: null,
       ytdlpState: info.ytdlpState
@@ -1854,6 +2247,10 @@ export class QueueManager extends EventEmitter {
   async pause(id: string): Promise<boolean> {
     const d = this.downloads.get(id)
     if (!d) return false
+    // v1.8: a user pause is user intent — it cancels any budget
+    // auto-resume and any gate override for this row.
+    d.budgetPaused = false
+    this.gateOverrides.delete(id)
     // Phase 6: a fallback row (engine 'aria2', actually running via
     // yt-dlp) pauses like a yt-dlp row — kill the yt-dlp job, keep the
     // .part file for resume.
@@ -1941,6 +2338,10 @@ export class QueueManager extends EventEmitter {
     d.status = 'queued'
     d.errorCode = null
     d.errorMessage = null
+    // v1.8: an explicit resume overrides the budget gate for this
+    // row — the user just said "download it now".
+    d.budgetPaused = false
+    this.gateOverrides.add(id)
     this.db.updateDownload(id, {
       status: 'queued',
       doneBytes: d.doneBytes,
@@ -2101,6 +2502,9 @@ export class QueueManager extends EventEmitter {
     }
     this.deleteExtCookiesFile(d)
     this.extHeaders.delete(id)
+    // v1.8: drop budget bookkeeping for the removed row.
+    this.usageSeen.delete(id)
+    this.gateOverrides.delete(id)
     this.downloads.delete(id)
     this.db.deleteDownload(id)
     void this.pump()
@@ -2110,6 +2514,32 @@ export class QueueManager extends EventEmitter {
   shutdown(): void {
     this.shutDown = true
     this.stopPoller()
+    // v1.8: stop the budget tick + flush the last usage deltas.
+    if (this.budgetTimer) {
+      clearInterval(this.budgetTimer)
+      this.budgetTimer = null
+    }
+    this.flushUsage()
+  }
+
+  /**
+   * v1.8: a scheduled "run now" is explicit user intent (they
+   * configured the schedule) — queued rows override the budget
+   * gate for this run.
+   */
+  runScheduled(): void {
+    for (const d of this.downloads.values()) {
+      if (d.status === 'queued' || (d.budgetPaused && d.status === 'paused')) {
+        d.budgetPaused = false
+        if (d.status === 'paused') {
+          d.status = 'queued'
+          this.db.updateDownload(d.id, { status: 'queued' })
+          this.emitStatus(d.id)
+        }
+        this.gateOverrides.add(d.id)
+      }
+    }
+    void this.pump()
   }
 
   // ------------------------------------------------------------------
@@ -2212,7 +2642,11 @@ export class QueueManager extends EventEmitter {
 
   /** Scheduler: resume everything paused and let the pump start the queue. */
   async startScheduledRun(): Promise<number> {
-    return this.resumeAll()
+    const n = await this.resumeAll()
+    // v1.8: a scheduled run is user intent — queued rows override
+    // the budget gate for this run too.
+    this.runScheduled()
+    return n
   }
 
   /**
@@ -2326,7 +2760,15 @@ export class QueueManager extends EventEmitter {
         const next = [...this.downloads.values()]
           // v1.6: conflicted rows wait for the user's choice.
           // v1.7: torrent rows wait for the file selection.
-          .filter((d) => d.status === 'queued' && !d.nameConflict && !d.torrentSelectionPending)
+          // v1.8: metered rows wait while the budget gate holds
+          // (local rows and user overrides pass through).
+          .filter(
+            (d) =>
+              d.status === 'queued' &&
+              !d.nameConflict &&
+              !d.torrentSelectionPending &&
+              this.gateAllows(d)
+          )
           .sort(
             (a, b) =>
               Number(b.pinned) - Number(a.pinned) ||
@@ -3417,10 +3859,452 @@ export class QueueManager extends EventEmitter {
       completedAt: d.completedAt
     })
     this.emitStatus(id)
+    // v1.8: final usage flush + gate override cleanup.
+    this.flushUsage()
+    this.gateOverrides.delete(id)
+    d.budgetPaused = false
     // Security: Mark-of-the-Web + Defender scan (best-effort, never
     // blocks completion — a threat only warns, it never fails the file).
     void this.runPostDownloadSecurity(d)
+    // v1.8: completion webhook + post-download intelligence
+    // (publisher verify, perceptual dupe check, clean-rename,
+    // category suggestion) — all fire-and-forget, never blocking.
+    this.fireWebhook(d, 'download.completed')
+    void this.runPostCompleteIntelligence(d)
     void this.pump()
+  }
+
+  /** v1.8: POST the completion/failure webhook when enabled. */
+  private fireWebhook(d: DownloadInfo, event: 'download.completed' | 'download.failed'): void {
+    const s = this.settings.get()
+    if (!s.webhookEnabled || !s.webhookUrl) return
+    const payload = buildWebhookEvent(d, event)
+    void sendWebhook(s.webhookUrl, payload).then((ok) => {
+      logMain('info', `webhook ${event} for ${d.filename}: ${ok ? 'delivered' : 'failed'}`)
+    })
+  }
+
+  /**
+   * v1.8: post-completion intelligence. Every step is guarded and
+   * fail-soft — a completed download stays completed whatever
+   * happens here.
+   */
+  private async runPostCompleteIntelligence(d: DownloadInfo): Promise<void> {
+    const s = this.settings.get()
+    try {
+      if (s.publisherVerify && parseGithubReleaseUrl(d.url)) {
+        await this.verifyPublisher(d.id)
+      }
+    } catch {
+      // Verification is advisory — completion stands.
+    }
+    try {
+      await this.detectDuplicateContent(d)
+    } catch {
+      // Hashing is advisory.
+    }
+    try {
+      this.suggestCleanRename(d)
+    } catch {
+      // Advisory.
+    }
+    try {
+      this.suggestCategory(d)
+    } catch {
+      // Advisory.
+    }
+  }
+
+  /**
+   * v1.8: verify a completed GitHub release asset against the
+   * publisher's SHA-256 digest. Match -> publisherVerified=true;
+   * mismatch -> false (loud flag, file kept); no digest published ->
+   * null with an honest outcome string.
+   */
+  async verifyPublisher(id: string): Promise<PublisherVerifyResult> {
+    const d = this.downloads.get(id)
+    if (!d) return { ok: false, outcome: 'not-found', publisherSha256: null, sha256: null }
+    const ref = parseGithubReleaseUrl(d.url)
+    if (!ref) return { ok: false, outcome: 'not-github', publisherSha256: null, sha256: null }
+    if (d.status !== 'completed' || !existsSync(d.savePath)) {
+      return { ok: false, outcome: 'not-completed', publisherSha256: null, sha256: null }
+    }
+    const apiUrl = releaseApiUrl(ref)
+    let assets = this.publisherCache.get(apiUrl)
+    if (!assets) {
+      try {
+        // Unauthenticated GitHub API is 60 req/h per IP — behind
+        // CGNAT (common in BD) that budget is shared and often gone.
+        // A GITHUB_TOKEN in the environment raises it to 5000/h. The
+        // token is read per call, never stored or logged.
+        const ghToken = process.env.GITHUB_TOKEN?.trim()
+        const res = await fetch(apiUrl, {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'DOVIRA',
+            'X-GitHub-Api-Version': '2022-11-28',
+            ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {})
+          },
+          signal: AbortSignal.timeout(15_000)
+        })
+        if (!res.ok) {
+          return { ok: false, outcome: 'fetch-failed', publisherSha256: null, sha256: null }
+        }
+        assets = parseReleaseAssets((await res.json()) as unknown)
+        this.publisherCache.set(apiUrl, assets)
+      } catch {
+        return { ok: false, outcome: 'fetch-failed', publisherSha256: null, sha256: null }
+      }
+    }
+    const digest = publisherSha256(assets, ref.asset)
+    if (!digest) {
+      d.publisherSha256 = null
+      d.publisherVerified = null
+      this.db.updateDownload(id, { publisherSha256: null, publisherVerified: null })
+      this.emitStatus(id)
+      return { ok: true, outcome: 'no-digest', publisherSha256: null, sha256: null }
+    }
+    let sha: string
+    try {
+      sha = (await sha256File(d.savePath)).toLowerCase()
+    } catch {
+      return { ok: false, outcome: 'read-failed', publisherSha256: digest, sha256: null }
+    }
+    const verified = sha === digest
+    d.publisherSha256 = digest
+    d.publisherVerified = verified
+    d.sha256 = sha
+    d.sha256CheckedAt = Date.now()
+    this.db.updateDownload(id, {
+      publisherSha256: digest,
+      publisherVerified: verified,
+      sha256: sha,
+      sha256CheckedAt: d.sha256CheckedAt
+    })
+    this.emitStatus(id)
+    if (!verified) {
+      logMain('warn', `publisher digest MISMATCH for ${d.filename} — file kept, flagged`)
+      this.emitToast({ key: 'toast.publisherMismatch', params: { filename: d.filename } })
+    }
+    return {
+      ok: true,
+      outcome: verified ? 'verified' : 'mismatch',
+      publisherSha256: digest,
+      sha256: sha
+    }
+  }
+
+  /**
+   * v1.8: perceptual duplicate detection — hash 3 frames of a
+   * completed video and compare against earlier completed videos.
+   * A near-identical hash flags "same content" (different encode /
+   * resolution), which the URL/name duplicate checks cannot see.
+   */
+  private async detectDuplicateContent(d: DownloadInfo): Promise<void> {
+    if (d.kind !== 'video') return
+    const ext = d.filename.toLowerCase().split('.').pop() ?? ''
+    if (!['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v', 'ts'].includes(ext)) return
+    if (!existsSync(d.savePath)) return
+    const ffmpeg = findBinary('ffmpeg', app.getAppPath(), process.resourcesPath)
+    // ffprobe is not a bundled engine of its own — use the sibling of
+    // ffmpeg when present; computeFrameHash works without it.
+    let ffprobe: string | null = null
+    if (ffmpeg) {
+      const sibling = join(dirname(ffmpeg), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe')
+      if (existsSync(sibling)) ffprobe = sibling
+    }
+    const hash = await computeFrameHash(ffmpeg, ffprobe, d.savePath)
+    if (!hash) return
+    d.frameHash = hash
+    let duplicateOf: string | null = null
+    for (const other of this.db.listFrameHashes(d.id)) {
+      if (isDuplicateContent(hash, other.frameHash)) {
+        duplicateOf = other.id
+        break
+      }
+    }
+    d.duplicateOfId = duplicateOf
+    this.db.updateDownload(d.id, { frameHash: hash, duplicateOfId: duplicateOf })
+    this.emitStatus(d.id)
+    if (duplicateOf) {
+      const orig = this.downloads.get(duplicateOf)
+      this.emitToast({
+        key: 'toast.duplicateContent',
+        params: { filename: d.filename, original: orig?.filename ?? '' }
+      })
+    }
+  }
+
+  /** v1.8: clean-rename suggestion (or immediate apply when enabled). */
+  private suggestCleanRename(d: DownloadInfo): void {
+    const s = this.settings.get()
+    const cleaned = cleanReleaseName(d.filename)
+    if (!cleaned.changed) return
+    if (s.autoRenameClean) {
+      void this.applyCleanRename(d.id)
+      return
+    }
+    d.suggestedName = cleaned.name
+    this.db.updateDownload(d.id, { suggestedName: cleaned.name })
+    this.emitStatus(d.id)
+  }
+
+  /**
+   * v1.8: apply the clean rename to a completed download. The
+   * original filename is kept for one-click undo. Never overwrites
+   * an existing file — a collision resolves to "name (1)".
+   */
+  async applyCleanRename(id: string): Promise<{ ok: boolean; name?: string; error?: string }> {
+    const d = this.downloads.get(id)
+    if (!d || d.status !== 'completed') return { ok: false, error: 'not-completed' }
+    const cleaned = cleanReleaseName(d.filename)
+    if (!cleaned.changed && !d.suggestedName) return { ok: false, error: 'no-change' }
+    const target = d.suggestedName ?? cleaned.name
+    if (!existsSync(d.savePath)) return { ok: false, error: 'file-missing' }
+    const dir = dirname(d.savePath)
+    const nextPath = this.resolveUniqueSavePath(dir, target)
+    try {
+      renameSync(d.savePath, nextPath)
+    } catch {
+      return { ok: false, error: 'rename-failed' }
+    }
+    d.originalFilename = d.filename
+    d.filename = basename(nextPath)
+    d.savePath = nextPath
+    d.suggestedName = null
+    this.db.updateDownload(id, {
+      filename: d.filename,
+      savePath: d.savePath,
+      originalFilename: d.originalFilename,
+      suggestedName: null
+    })
+    this.emitStatus(id)
+    return { ok: true, name: d.filename }
+  }
+
+  /** v1.8: undo a clean rename (restore the original filename). */
+  async undoCleanRename(id: string): Promise<{ ok: boolean; error?: string }> {
+    const d = this.downloads.get(id)
+    if (!d || !d.originalFilename) return { ok: false, error: 'nothing-to-undo' }
+    if (!existsSync(d.savePath)) return { ok: false, error: 'file-missing' }
+    const dir = dirname(d.savePath)
+    const nextPath = this.resolveUniqueSavePath(dir, d.originalFilename)
+    try {
+      renameSync(d.savePath, nextPath)
+    } catch {
+      return { ok: false, error: 'rename-failed' }
+    }
+    d.filename = basename(nextPath)
+    d.savePath = nextPath
+    d.originalFilename = null
+    this.db.updateDownload(id, {
+      filename: d.filename,
+      savePath: d.savePath,
+      originalFilename: null
+    })
+    this.emitStatus(id)
+    return { ok: true }
+  }
+
+  /** v1.8: dismiss the rename suggestion without applying it. */
+  dismissRenameSuggestion(id: string): boolean {
+    const d = this.downloads.get(id)
+    if (!d) return false
+    d.suggestedName = null
+    this.db.updateDownload(id, { suggestedName: null })
+    this.emitStatus(id)
+    return true
+  }
+
+  /**
+   * v1.8: category auto-suggest — when the rules now classify the
+   * finished file into a different category than the one it landed
+   * in, offer the move (one-click accept in the drawer). Only
+   * suggested, never moved silently.
+   */
+  private suggestCategory(d: DownloadInfo): void {
+    const s = this.settings.get()
+    const suggested = categorize({
+      filename: d.filename,
+      kind: d.kind,
+      site: d.site,
+      overrides: s.organizerOverrides
+    })
+    if (suggested === d.category || suggested === 'Others') return
+    d.categorySuggested = suggested as DownloadCategory
+    this.db.updateDownload(d.id, { categorySuggested: d.categorySuggested })
+    this.emitStatus(d.id)
+  }
+
+  /** v1.8: accept the category suggestion (moves the file). */
+  async acceptCategorySuggestion(id: string): Promise<boolean> {
+    const d = this.downloads.get(id)
+    if (!d || !d.categorySuggested) return false
+    const target = d.categorySuggested
+    d.categorySuggested = null
+    this.db.updateDownload(id, { categorySuggested: null })
+    const res = await this.moveToCategory([id], target, true)
+    return res.updated > 0
+  }
+
+  /** v1.8: dismiss the category suggestion. */
+  dismissCategorySuggestion(id: string): boolean {
+    const d = this.downloads.get(id)
+    if (!d) return false
+    d.categorySuggested = null
+    this.db.updateDownload(id, { categorySuggested: null })
+    this.emitStatus(id)
+    return true
+  }
+
+  // ---------------------------------------------------------------
+  // v1.8: AI batch rules (Add-dialog IPC surface).
+  // ---------------------------------------------------------------
+
+  /**
+   * Parse a natural-language rule. Deterministic local grammar
+   * first; when fragments remain unparsed and the user enabled
+   * model refinement, a model (local first, else Gemini with the
+   * user's key) fills the gaps.
+   */
+  async parseRule(text: string): Promise<BatchRule> {
+    const local = parseBatchRule(text.slice(0, 2000))
+    const s = this.settings.get()
+    if (!s.aiRulesUseModel || local.unparsed.length === 0) return local
+    const geminiApiKey =
+      this.tokenCrypto && s.geminiApiKeyEncrypted
+        ? loadSecret(this.settings, this.tokenCrypto, GEMINI_KEY_KEYS)
+        : s.geminiApiKey
+    return refineRuleWithModel(text, local, {
+      localModel: {
+        enabled: s.localModelEnabled,
+        provider: s.localModelProvider,
+        endpoint: s.localModelEndpoint,
+        model: s.localModelName
+      },
+      geminiApiKey
+    })
+  }
+
+  /** Judge list items against a parsed rule (Add-dialog draft ticks). */
+  applyRule(rule: BatchRule, items: RuleItem[]): RuleVerdict[] {
+    return applyBatchRule(rule, items.slice(0, 2000))
+  }
+
+  // ---------------------------------------------------------------
+  // v1.8: RPC queue port (aria2-compatible JSON-RPC surface).
+  // ---------------------------------------------------------------
+
+  /**
+   * aria2 GIDs are 16 hex chars; DOVIRA ids are UUIDs. Map id -> gid
+   * deterministically (SHA-256 prefix) so aria2 clients that validate
+   * the gid shape work; resolution accepts either form.
+   */
+  private rpcGid(id: string): string {
+    return createHash('sha256').update(id).digest('hex').slice(0, 16)
+  }
+
+  private rpcResolve(gid: string): DownloadInfo | undefined {
+    const direct = this.downloads.get(gid)
+    if (direct) return direct
+    for (const d of this.downloads.values()) {
+      if (this.rpcGid(d.id) === gid) return d
+    }
+    return undefined
+  }
+
+  private rpcShape(d: DownloadInfo): RpcStatusShape {
+    const status: RpcStatusShape['status'] =
+      d.status === 'downloading' || d.status === 'processing' || d.status === 'fetching_info'
+        ? 'active'
+        : d.status === 'queued'
+          ? 'waiting'
+          : d.status === 'paused'
+            ? 'paused'
+            : d.status === 'completed'
+              ? 'complete'
+              : d.status === 'failed'
+                ? 'error'
+                : 'removed'
+    return {
+      gid: this.rpcGid(d.id),
+      status,
+      totalLength: d.totalBytes,
+      completedLength: d.doneBytes,
+      downloadSpeed: d.speedBps,
+      files: [{ path: d.savePath, length: d.totalBytes }],
+      ...(d.errorMessage ? { errorMessage: d.errorMessage } : {})
+    }
+  }
+
+  /** The port the RPC server dispatches onto. */
+  rpcPort(): RpcQueuePort {
+    return {
+      addUri: async (uris: string[], options: RpcAddOptions): Promise<string> => {
+        const s = this.settings.get()
+        const res = await this.add(uris[0], options.dir || s.downloadDir, {
+          filename: options.out,
+          connections: options.connections,
+          mirrors: uris.slice(1)
+        })
+        if (!res.ok || !res.id) throw new Error(res.error ?? 'add failed')
+        return this.rpcGid(res.id)
+      },
+      tellStatus: (gid: string): RpcStatusShape | null => {
+        const d = this.rpcResolve(gid)
+        return d ? this.rpcShape(d) : null
+      },
+      listActive: (): RpcStatusShape[] =>
+        [...this.downloads.values()]
+          .filter((d) => ['downloading', 'processing', 'fetching_info'].includes(d.status))
+          .map((d) => this.rpcShape(d)),
+      listWaiting: (): RpcStatusShape[] =>
+        [...this.downloads.values()]
+          .filter((d) => d.status === 'queued' || d.status === 'paused')
+          .map((d) => this.rpcShape(d)),
+      pause: (gid: string): boolean => {
+        const d = this.rpcResolve(gid)
+        if (!d) return false
+        void this.pause(d.id)
+        return true
+      },
+      unpause: (gid: string): boolean => {
+        const d = this.rpcResolve(gid)
+        if (!d) return false
+        void this.resume(d.id)
+        return true
+      },
+      remove: (gid: string): boolean => {
+        const d = this.rpcResolve(gid)
+        if (!d) return false
+        void this.remove(d.id, false)
+        return true
+      },
+      pauseAll: (): void => {
+        for (const d of [...this.downloads.values()]) {
+          if (d.status === 'downloading') void this.pause(d.id)
+        }
+      },
+      unpauseAll: (): void => {
+        for (const d of [...this.downloads.values()]) {
+          if (d.status === 'paused') void this.resume(d.id)
+        }
+      },
+      globalStat: () => {
+        let downloadSpeed = 0
+        let numActive = 0
+        let numWaiting = 0
+        let numStopped = 0
+        for (const d of this.downloads.values()) {
+          if (d.status === 'downloading') {
+            numActive++
+            downloadSpeed += d.speedBps
+          } else if (d.status === 'queued' || d.status === 'paused') numWaiting++
+          else if (['completed', 'failed', 'cancelled'].includes(d.status)) numStopped++
+        }
+        return { downloadSpeed, numActive, numWaiting, numStopped }
+      }
+    }
   }
 
   /** v1.7: delete deselected torrent files aria2 materialized. */
@@ -3563,6 +4447,11 @@ export class QueueManager extends EventEmitter {
       errorMessage: d.errorMessage
     })
     this.emitStatus(d.id)
+    // v1.8: failed downloads still consumed data — flush + webhook.
+    this.flushUsage()
+    this.gateOverrides.delete(d.id)
+    d.budgetPaused = false
+    this.fireWebhook(d, 'download.failed')
     void this.pump()
   }
 

@@ -43,6 +43,14 @@ interface DownloadRow {
   torrent_selection_pending: number
   torrent_files: string | null
   torrent_selection: string | null
+  is_local: number
+  publisher_sha256: string | null
+  publisher_verified: number | null
+  frame_hash: string | null
+  duplicate_of_id: string | null
+  original_filename: string | null
+  suggested_name: string | null
+  category_suggested: string | null
   created_at: number
   started_at: number | null
   completed_at: number | null
@@ -94,6 +102,8 @@ export interface DownloadInsert {
   torrentSelectionPending?: boolean
   torrentFiles?: string | null
   torrentSelection?: string | null
+  /** v1.8: local-route download (LAN/private/local-mirror host). */
+  isLocal?: boolean
   createdAt: number
   startedAt?: number | null
   completedAt?: number | null
@@ -133,6 +143,15 @@ export interface DownloadPatch {
   torrentSelectionPending?: boolean
   torrentFiles?: string | null
   torrentSelection?: string | null
+  /** v1.8: Signature core fields. */
+  isLocal?: boolean
+  publisherSha256?: string | null
+  publisherVerified?: boolean | null
+  frameHash?: string | null
+  duplicateOfId?: string | null
+  originalFilename?: string | null
+  suggestedName?: string | null
+  categorySuggested?: DownloadCategory | null
 }
 
 /**
@@ -248,6 +267,28 @@ const MIGRATIONS: { version: number; sql: string }[] = [
       ALTER TABLE downloads ADD COLUMN torrent_files TEXT;
       ALTER TABLE downloads ADD COLUMN torrent_selection TEXT;
     `
+  },
+  {
+    // v1.8 (Signature core): local-route flag, publisher verification,
+    // perceptual frame hash + duplicate link, clean-rename undo/suggest,
+    // category suggestion — plus the per-day data-usage ledger that
+    // feeds the monthly budget and the night-window cap.
+    version: 9,
+    sql: `
+      ALTER TABLE downloads ADD COLUMN is_local INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE downloads ADD COLUMN publisher_sha256 TEXT;
+      ALTER TABLE downloads ADD COLUMN publisher_verified INTEGER;
+      ALTER TABLE downloads ADD COLUMN frame_hash TEXT;
+      ALTER TABLE downloads ADD COLUMN duplicate_of_id TEXT;
+      ALTER TABLE downloads ADD COLUMN original_filename TEXT;
+      ALTER TABLE downloads ADD COLUMN suggested_name TEXT;
+      ALTER TABLE downloads ADD COLUMN category_suggested TEXT;
+      CREATE TABLE IF NOT EXISTS data_usage (
+        day TEXT PRIMARY KEY,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        local_bytes INTEGER NOT NULL DEFAULT 0
+      );
+    `
   }
 ]
 
@@ -306,7 +347,22 @@ function rowToInfo(row: DownloadRow): DownloadInfo {
     ratio: 0,
     dhtEnabled: null,
     topPeerDownBps: 0,
-    topPeerUpBps: 0
+    topPeerUpBps: 0,
+    isLocal: row.is_local === 1,
+    publisherSha256: row.publisher_sha256 ?? null,
+    publisherVerified:
+      row.publisher_verified === null || row.publisher_verified === undefined
+        ? null
+        : row.publisher_verified === 1,
+    frameHash: row.frame_hash ?? null,
+    duplicateOfId: row.duplicate_of_id ?? null,
+    originalFilename: row.original_filename ?? null,
+    suggestedName: row.suggested_name ?? null,
+    categorySuggested:
+      row.category_suggested && (CATEGORIES as readonly string[]).includes(row.category_suggested)
+        ? (row.category_suggested as DownloadCategory)
+        : null,
+    budgetPaused: false
   }
 }
 
@@ -346,7 +402,11 @@ function parseTorrentSelection(json: string | null): {
         if (val === 'high') priorities[k] = 'high'
       }
     }
-    return { torrentSelected: selected, torrentPriorities: priorities, torrentSelectionExpanded: v.expanded !== false }
+    return {
+      torrentSelected: selected,
+      torrentPriorities: priorities,
+      torrentSelectionExpanded: v.expanded !== false
+    }
   } catch {
     return empty
   }
@@ -423,8 +483,8 @@ export class DoviraDb {
            site, remote_id, engine, engine_ref, format_id, format_string,
            ytdlp_state, sort_order, speed_limit_kbps, pinned, created_at, started_at, completed_at,
            category, sha256, sha256_checked_at, name_conflict, connections_override,
-           torrent_selection_pending, torrent_files, torrent_selection)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           torrent_selection_pending, torrent_files, torrent_selection, is_local)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         d.id,
@@ -460,7 +520,8 @@ export class DoviraDb {
         d.connectionsOverride ?? 0,
         d.torrentSelectionPending ? 1 : 0,
         d.torrentFiles ?? null,
-        d.torrentSelection ?? null
+        d.torrentSelection ?? null,
+        d.isLocal ? 1 : 0
       )
   }
 
@@ -495,19 +556,34 @@ export class DoviraDb {
       ['connectionsOverride', 'connections_override'],
       ['torrentSelectionPending', 'torrent_selection_pending'],
       ['torrentFiles', 'torrent_files'],
-      ['torrentSelection', 'torrent_selection']
+      ['torrentSelection', 'torrent_selection'],
+      ['isLocal', 'is_local'],
+      ['publisherSha256', 'publisher_sha256'],
+      ['publisherVerified', 'publisher_verified'],
+      ['frameHash', 'frame_hash'],
+      ['duplicateOfId', 'duplicate_of_id'],
+      ['originalFilename', 'original_filename'],
+      ['suggestedName', 'suggested_name'],
+      ['categorySuggested', 'category_suggested']
     ]
     for (const [key, col] of map) {
       if (patch[key] !== undefined) {
         sets.push(`${col} = ?`)
-        // pinned/nameConflict are booleans in the patch, 0/1 in the DB.
-        values.push(
-          key === 'pinned' || key === 'nameConflict' || key === 'torrentSelectionPending'
-            ? (patch[key] as boolean)
-              ? 1
-              : 0
-            : (patch[key] as string | number | null)
-        )
+        // Booleans in the patch are 0/1 in the DB; publisherVerified is
+        // tri-state (null stays null — "not checked" is not "mismatch").
+        if (
+          key === 'pinned' ||
+          key === 'nameConflict' ||
+          key === 'torrentSelectionPending' ||
+          key === 'isLocal'
+        ) {
+          values.push((patch[key] as boolean) ? 1 : 0)
+        } else if (key === 'publisherVerified') {
+          const v = patch[key] as boolean | null
+          values.push(v === null ? null : v ? 1 : 0)
+        } else {
+          values.push(patch[key] as string | number | null)
+        }
       }
     }
     if (sets.length === 0) return
@@ -602,6 +678,71 @@ export class DoviraDb {
       .prepare("DELETE FROM downloads WHERE status IN ('completed', 'failed', 'cancelled')")
       .run() as unknown as { changes: number }
     return result.changes ?? 0
+  }
+
+  // ---------------------------------------------------------------
+  // v1.8: data-usage ledger (per local day). Metered bytes and
+  // local-route bytes are tracked separately so the monthly budget
+  // and night cap can exempt local traffic.
+  // ---------------------------------------------------------------
+
+  /** Add downloaded bytes to a day's ledger row (created on first use). */
+  addUsage(day: string, bytes: number, localBytes: number): void {
+    if (bytes <= 0 && localBytes <= 0) return
+    this.db
+      .prepare(
+        `INSERT INTO data_usage (day, bytes, local_bytes) VALUES (?, ?, ?)
+         ON CONFLICT(day) DO UPDATE SET
+           bytes = bytes + excluded.bytes,
+           local_bytes = local_bytes + excluded.local_bytes`
+      )
+      .run(day, Math.max(0, Math.floor(bytes)), Math.max(0, Math.floor(localBytes)))
+  }
+
+  /** Ledger totals for one day (zeros when the day has no row). */
+  usageForDay(day: string): { bytes: number; localBytes: number } {
+    const row = this.db
+      .prepare('SELECT bytes, local_bytes FROM data_usage WHERE day = ?')
+      .get(day) as { bytes: number; local_bytes: number } | undefined
+    return { bytes: row?.bytes ?? 0, localBytes: row?.local_bytes ?? 0 }
+  }
+
+  /** Ledger totals across an explicit day list (night windows span 2 days). */
+  usageForDays(days: string[]): { bytes: number; localBytes: number } {
+    let bytes = 0
+    let localBytes = 0
+    for (const day of days) {
+      const u = this.usageForDay(day)
+      bytes += u.bytes
+      localBytes += u.localBytes
+    }
+    return { bytes, localBytes }
+  }
+
+  /** Ledger totals for a calendar month ("YYYY-MM" prefix). */
+  usageForMonth(monthPrefix: string): { bytes: number; localBytes: number } {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(local_bytes), 0) AS local_bytes
+         FROM data_usage WHERE day LIKE ?`
+      )
+      .get(`${monthPrefix}%`) as { bytes: number; local_bytes: number } | undefined
+    return { bytes: row?.bytes ?? 0, localBytes: row?.local_bytes ?? 0 }
+  }
+
+  /**
+   * v1.8: completed videos that carry a perceptual frame hash — the
+   * candidate set for duplicate-content detection (newest first).
+   */
+  listFrameHashes(excludeId: string): { id: string; frameHash: string }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, frame_hash FROM downloads
+         WHERE status = 'completed' AND frame_hash IS NOT NULL AND id != ?
+         ORDER BY completed_at DESC LIMIT 200`
+      )
+      .all(excludeId) as unknown as { id: string; frame_hash: string }[]
+    return rows.map((r) => ({ id: r.id, frameHash: r.frame_hash }))
   }
 
   getSetting(key: string): string | null {
