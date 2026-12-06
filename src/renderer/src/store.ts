@@ -40,7 +40,7 @@ import type { SortMode } from './util/listView.ts'
 export type { SortMode }
 
 export type Filter = 'all' | 'downloading' | 'queued' | 'completed' | 'video' | 'audio' | 'files'
-export type View = 'home' | 'history' | 'settings' | 'assistant' | 'subscriptions'
+export type View = 'home' | 'history' | 'settings' | 'assistant' | 'subscriptions' | 'study'
 
 export interface Toast {
   key: string

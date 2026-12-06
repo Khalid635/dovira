@@ -173,6 +173,18 @@ export interface DownloadInfo {
   lanFiles: LanFetchFile[]
   /** Torrent infohash (hex) once metadata is known — the LAN index key. */
   torrentInfoHash: string | null
+  // ---------------------------------------------------------------
+  // v2.0 (Study pack): course membership for downloads added as
+  // part of a course. Persisted (DB migration v11). All null for
+  // ordinary downloads — and for every download while Study mode
+  // has never been used.
+  // ---------------------------------------------------------------
+  /** Course this download belongs to (null = not a course download). */
+  courseId: string | null
+  /** Module/week folder label inside the course (e.g. "Week 03"). */
+  courseModule: string | null
+  /** 1-based position inside the course playlist. */
+  courseIndex: number | null
 }
 
 /** v1.9: one file of a LAN fetch plan (torrent multi-file fetch). */
@@ -387,6 +399,137 @@ export interface Settings {
   lanSpeedCapKBps: number
   /** Manual peers "host:port" (AP-isolation fallback when mDNS fails). */
   lanManualPeers: string[]
+  // ---------------------------------------------------------------
+  // v2.0 (Study pack): an OPTIONAL module for students — course
+  // folders, Bangla subtitle translation, transcript clip search,
+  // notes skeletons, Anki export. Default OFF; while off, no Study
+  // UI exists anywhere and no study work runs. The toggle itself
+  // lives in Settings > Study.
+  // ---------------------------------------------------------------
+  /** Master switch for the Study pack. Default OFF. */
+  studyModeEnabled: boolean
+  /** Translate course subtitles to Bangla (needs a provider below). */
+  studyTranslateBn: boolean
+  /**
+   * Translation provider: 'auto' = local model (Ollama/LM Studio)
+   * when enabled, else Gemini with the user's own key. 'gemini' /
+   * 'ollama' force one path. No provider = translation explains
+   * itself in the UI; nothing is ever faked.
+   */
+  studyTranslateProvider: 'auto' | 'gemini' | 'ollama'
+  /** Preferred subtitle source language for course downloads. */
+  studySubtitleLang: string
+  /** Course video quality cap ('' = use defaultVideoQuality). */
+  studyQuality: string
+  /** Generate a notes skeleton (.notes.md) beside course videos. */
+  studyNotesEnabled: boolean
+  /** Allow Anki TSV export from notes/transcripts. */
+  studyAnkiEnabled: boolean
+  /** Seconds of padding added around a transcript clip match. */
+  studyClipPaddingSec: number
+}
+
+/** v2.0: one planned course entry (a playlist video + its folder). */
+export interface CoursePlanEntry {
+  /** 1-based position in the playlist. */
+  index: number
+  videoId: string
+  title: string
+  url: string
+  duration: number | null
+  thumbnail: string | null
+  /** Module/week label parsed from the title (null = ungrouped). */
+  moduleLabel: string | null
+  /** Folder name inside the course folder ('' = course root). */
+  folder: string
+  /** Planned file name (sanitized, index-prefixed). */
+  filename: string
+}
+
+/** v2.0: a playlist organized into a course (preview + persisted plan). */
+export interface CoursePlan {
+  url: string
+  title: string
+  uploader: string | null
+  /** Course folder name under the download dir. */
+  folder: string
+  entries: CoursePlanEntry[]
+  /** Module labels in first-seen order ('' = root group). */
+  modules: { label: string; folder: string; count: number }[]
+}
+
+/** v2.0: a saved course with live progress derived from downloads. */
+export interface CourseInfo {
+  id: string
+  url: string
+  title: string
+  uploader: string | null
+  folder: string
+  quality: string
+  subtitles: boolean
+  createdAt: number
+  total: number
+  completed: number
+  downloading: number
+  failed: number
+  /** Per-module progress (label '' = course root group). */
+  modules: { label: string; total: number; completed: number }[]
+  /** Planned entries not yet added as downloads (resume adds these). */
+  missing: number
+}
+
+/** v2.0: one transcript cue (subtitle line with timestamps). */
+export interface TranscriptCue {
+  start: number
+  end: number
+  text: string
+}
+
+/** v2.0: one transcript search hit with surrounding context. */
+export interface TranscriptMatch {
+  /** Index of the first matching cue. */
+  cueIndex: number
+  start: number
+  end: number
+  /** The matched text (joined cues). */
+  text: string
+  /** A little text before/after for orientation. */
+  contextBefore: string
+  contextAfter: string
+}
+
+/** v2.0: result of a transcript search (clip finder). */
+export interface TranscriptSearchResult {
+  ok: boolean
+  /** 'study-off' | 'no-transcript' | 'fetch-failed' | 'invalid-url' */
+  error?: string
+  title?: string
+  duration?: number | null
+  /** Language of the transcript that was used. */
+  lang?: string
+  /** True when the transcript came from auto-generated captions. */
+  auto?: boolean
+  cueCount?: number
+  matches: TranscriptMatch[]
+}
+
+/** v2.0: Study pack status for Settings + the Study page. */
+export interface StudyStatus {
+  enabled: boolean
+  /** A translation provider is usable right now. */
+  translateReady: boolean
+  /** Which provider would run ('ollama' | 'gemini' | null). */
+  translateProvider: 'ollama' | 'gemini' | null
+  /** Why translation is unavailable (i18n key), null when ready. */
+  translateBlocker: string | null
+  courseCount: number
+}
+
+/** v2.0: one chapter marker from a video's metadata. */
+export interface VideoChapter {
+  start: number
+  end: number | null
+  title: string
 }
 
 /** v1.9: one LAN peer as the UI sees it (discovered and/or paired). */
@@ -750,6 +893,8 @@ export interface VideoInfo {
   extractor: string | null
   /** Phase 7: yt-dlp categories[0], e.g. "Music" — drives the organizer. */
   ytCategory: string | null
+  /** v2.0: chapter markers (Study notes headings). Empty when none. */
+  chapters: VideoChapter[]
   /** Multi-media picker: present when the URL resolves to several media items. */
   mediaItems?: MediaItem[]
 }
@@ -853,6 +998,10 @@ export interface AddOptions {
   applySmartName?: boolean
   /** v1.5: explicit organizer category (batch draft cards); wins over the rules. */
   category?: DownloadCategory | null
+  /** v2.0: course membership (Study pack course adds only). */
+  courseId?: string | null
+  courseModule?: string | null
+  courseIndex?: number | null
 }
 
 export interface EngineInfo {

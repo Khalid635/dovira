@@ -114,7 +114,17 @@ export const DEFAULT_SETTINGS: Settings = {
   lanAutoOffMinutes: 0,
   lanPort: 17542,
   lanSpeedCapKBps: 0,
-  lanManualPeers: []
+  lanManualPeers: [],
+  // v2.0 (Study pack): optional student module — OFF by default, so
+  // a fresh install shows no Study UI anywhere.
+  studyModeEnabled: false,
+  studyTranslateBn: true,
+  studyTranslateProvider: 'auto',
+  studySubtitleLang: 'en',
+  studyQuality: '',
+  studyNotesEnabled: true,
+  studyAnkiEnabled: true,
+  studyClipPaddingSec: 5
 }
 
 const COOKIE_BROWSERS = ['none', 'chrome', 'edge', 'firefox', 'brave'] as const
@@ -291,6 +301,27 @@ function normalizeSettings(next: Settings): Settings {
   next.lanPort = clampInt(next.lanPort, 17542, 1024, 65535)
   next.lanSpeedCapKBps = clampInt(next.lanSpeedCapKBps, 0, 0, 1_000_000)
   next.lanManualPeers = normalizeManualPeers(next.lanManualPeers)
+  // v2.0 (Study pack): the master switch only ever turns on
+  // explicitly; provider/quality fall back to safe values.
+  next.studyModeEnabled = next.studyModeEnabled === true
+  next.studyTranslateBn = next.studyTranslateBn !== false
+  if (
+    next.studyTranslateProvider !== 'auto' &&
+    next.studyTranslateProvider !== 'gemini' &&
+    next.studyTranslateProvider !== 'ollama'
+  ) {
+    next.studyTranslateProvider = 'auto'
+  }
+  if (typeof next.studySubtitleLang !== 'string' || next.studySubtitleLang.trim().length === 0) {
+    next.studySubtitleLang = 'en'
+  } else {
+    next.studySubtitleLang = next.studySubtitleLang.trim().slice(0, 16)
+  }
+  next.studyQuality =
+    next.studyQuality === '' || next.studyQuality == null ? '' : clampQuality(next.studyQuality)
+  next.studyNotesEnabled = next.studyNotesEnabled !== false
+  next.studyAnkiEnabled = next.studyAnkiEnabled !== false
+  next.studyClipPaddingSec = clampInt(next.studyClipPaddingSec, 5, 0, 120)
   return next
 }
 

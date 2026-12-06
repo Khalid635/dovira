@@ -114,6 +114,10 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
   const [publisherResult, setPublisherResult] = useState<PublisherVerifyResult | null>(null)
   const [publisherBusy, setPublisherBusy] = useState(false)
   const [renameBusy, setRenameBusy] = useState(false)
+  // v2.0: Study-pack drawer actions.
+  const [studyBusy, setStudyBusy] = useState(false)
+  const [studyNotes, setStudyNotes] = useState<string | null>(null)
+  const showToast = useStore((s) => s.showToast)
   const [expected, setExpected] = useState('')
   const [checksum, setChecksum] = useState<FileChecksumResult | null>(null)
   const [checksumBusy, setChecksumBusy] = useState(false)
@@ -242,6 +246,44 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
       .then((res) => setPublisherResult(res))
       .finally(() => setPublisherBusy(false))
   }
+  // v2.0: Study-pack actions for a completed video.
+  const runStudyNotes = async (): Promise<void> => {
+    setStudyBusy(true)
+    try {
+      const res = await window.dovira.studyReadNotes(d.id)
+      if (res.ok && res.markdown) setStudyNotes(res.markdown)
+      else showToast('toast.studyNoNotes')
+    } finally {
+      setStudyBusy(false)
+    }
+  }
+  const runStudyTranslate = async (): Promise<void> => {
+    setStudyBusy(true)
+    try {
+      const res = await window.dovira.studyTranslate(d.id)
+      if (res.ok) showToast('toast.studyTranslated', { filename: d.filename, n: res.translated ?? 0 })
+      else if (res.error === 'no-provider') showToast('toast.studyNoProvider')
+      else if (res.error === 'already-bangla') showToast('toast.studyAlreadyBangla')
+      else showToast('toast.studyFailed')
+    } finally {
+      setStudyBusy(false)
+    }
+  }
+  const runStudyAnki = async (): Promise<void> => {
+    setStudyBusy(true)
+    try {
+      const res = await window.dovira.studyExportAnki({ downloadId: d.id })
+      if (res.ok && res.path) {
+        showToast('toast.studyAnkiDone', { n: res.cards ?? 0 })
+        void window.dovira.showPathInFolder(res.path)
+      } else {
+        showToast('toast.studyFailed')
+      }
+    } finally {
+      setStudyBusy(false)
+    }
+  }
+
   const runRename = (fn: (id: string) => Promise<unknown>): void => {
     setRenameBusy(true)
     void fn(d.id).finally(() => setRenameBusy(false))
@@ -717,6 +759,45 @@ function DrawerBody({ d }: { d: DownloadInfo }): React.JSX.Element {
                     {t('drawer.renameUndo')}
                   </button>
                 </div>
+              </div>
+            )}
+            {/* v2.0: Study-pack actions (Study mode + completed video only). */}
+            {settings?.studyModeEnabled && d.kind === 'video' && d.status === 'completed' && (
+              <div className="drawer-note" data-testid="drawer-study">
+                <div>{t('drawer.study')}</div>
+                {d.courseModule && (
+                  <div className="mt-1 text-[12px] text-[var(--muted)]">
+                    {t('drawer.studyCourse', { module: d.courseModule })}
+                  </div>
+                )}
+                <div className="drawer-error-buttons">
+                  <button
+                    className="btn btn-sm"
+                    disabled={studyBusy}
+                    onClick={() => void runStudyNotes()}
+                  >
+                    {t('study.viewNotes')}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={studyBusy}
+                    onClick={() => void runStudyTranslate()}
+                  >
+                    {t('study.translateBn')}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={studyBusy}
+                    onClick={() => void runStudyAnki()}
+                  >
+                    {t('study.exportAnki')}
+                  </button>
+                </div>
+                {studyNotes && (
+                  <pre className="mt-2 max-h-[220px] overflow-y-auto whitespace-pre-wrap text-[12px] leading-relaxed">
+                    {studyNotes}
+                  </pre>
+                )}
               </div>
             )}
             <div className="drawer-category">

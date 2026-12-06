@@ -42,6 +42,7 @@ import { GEMINI_KEY_KEYS, loadSecret, storeSecret } from './secretStore.ts'
 import { safeStorage } from 'electron'
 import type { TokenCrypto } from './tokenStore.ts'
 import type { LanManager } from './lan/lanManager.ts'
+import type { StudyManager } from './study/studyManager.ts'
 import { parseHostPort } from './lan/netUtil.ts'
 
 /** safeStorage adapter for secretStore (same shape as index/localApi). */
@@ -108,6 +109,8 @@ export interface IpcDeps {
   getImpersonateStatus: () => Promise<ImpersonateStatus>
   /** v1.9: LAN hostel cache manager (Settings > LAN sharing). */
   lanManager: LanManager
+  /** v2.0: Study-pack manager (Settings > Study + Study page). */
+  studyManager: StudyManager
   /** v1.8: RPC server status (Settings > Automation). */
   getRpcStatus: () => RpcStatus
   /** v1.8: regenerate the RPC token; returns the fresh status. */
@@ -519,6 +522,68 @@ export function registerIpc(deps: IpcDeps): void {
   ipcMain.handle('dovira:lan:stopShare', (_e, id: unknown) =>
     typeof id === 'string' ? deps.lanManager.stopShare(id) : false
   )
+  // v2.0: Study pack (optional module — every handler refuses
+  // while Study mode is off; inputs re-validated, sizes capped).
+  ipcMain.handle('dovira:study:status', () => deps.studyManager.status())
+  ipcMain.handle('dovira:study:planCourse', (_e, url: unknown) =>
+    typeof url === 'string' && url.length <= 4096
+      ? deps.studyManager.planCourseFromUrl(url)
+      : { ok: false, error: 'invalid-url' }
+  )
+  ipcMain.handle(
+    'dovira:study:addCourse',
+    (_e, url: unknown, selected: unknown, opts: unknown) => {
+      if (typeof url !== 'string' || url.length > 4096) return { ok: false, error: 'invalid-url' }
+      const indexes = Array.isArray(selected)
+        ? selected.filter((n): n is number => typeof n === 'number' && n >= 1 && n <= 5000).slice(0, 500)
+        : null
+      const o = (opts ?? {}) as { quality?: unknown; subtitles?: unknown }
+      return deps.studyManager.addCourseFromUrl(url, indexes, {
+        quality: typeof o.quality === 'string' ? o.quality.slice(0, 8) : undefined,
+        subtitles: typeof o.subtitles === 'boolean' ? o.subtitles : undefined
+      })
+    }
+  )
+  ipcMain.handle('dovira:study:listCourses', () => deps.studyManager.listCourses())
+  ipcMain.handle('dovira:study:resumeCourse', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64
+      ? deps.studyManager.resumeCourse(id)
+      : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:removeCourse', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64
+      ? deps.studyManager.removeCourse(id)
+      : { ok: false }
+  )
+  ipcMain.handle('dovira:study:searchTranscript', (_e, url: unknown, query: unknown) =>
+    typeof url === 'string' && url.length <= 4096 && typeof query === 'string'
+      ? deps.studyManager.searchTranscript(url, query.slice(0, 200))
+      : { ok: false, error: 'invalid-url', matches: [] }
+  )
+  ipcMain.handle('dovira:study:addClip', (_e, url: unknown, start: unknown, end: unknown) =>
+    typeof url === 'string' &&
+    url.length <= 4096 &&
+    typeof start === 'number' &&
+    typeof end === 'number' &&
+    start >= 0 &&
+    end > start &&
+    end - start <= 6 * 3600
+      ? deps.studyManager.addClip(url, start, end)
+      : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:translate', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.studyManager.translateDownload(id) : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:readNotes', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.studyManager.readNotes(id) : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:exportAnki', (_e, target: unknown) => {
+    const t = (target ?? {}) as { courseId?: unknown; downloadId?: unknown }
+    return deps.studyManager.exportAnki({
+      courseId: typeof t.courseId === 'string' ? t.courseId.slice(0, 64) : undefined,
+      downloadId: typeof t.downloadId === 'string' ? t.downloadId.slice(0, 64) : undefined
+    })
+  })
   // AI Assistant (post-v1.0, v1.1.0): one question → structured answer.
   // Main re-validates the input; the question is capped at 500 chars.
   ipcMain.handle('dovira:assistant:ask', (_e, question: unknown) =>

@@ -5,6 +5,7 @@ import type {
   ExtensionApiStatus,
   ImpersonateStatus,
   LanStatus,
+  StudyStatus,
   RpcStatus,
   SchedulerStatus,
   Settings
@@ -77,6 +78,7 @@ const SECTIONS = [
   { id: 'settings-data-budget', labelKey: 'settings.navDataBudget' },
   { id: 'settings-automation', labelKey: 'settings.navAutomation' },
   { id: 'settings-lan', labelKey: 'settings.navLan' },
+  { id: 'settings-study', labelKey: 'settings.navStudy' },
   { id: 'settings-engines', labelKey: 'settings.navEngines' },
   { id: 'settings-app-update', labelKey: 'settings.navAppUpdate' },
   { id: 'settings-about', labelKey: 'settings.navAbout' }
@@ -191,6 +193,28 @@ export default function SettingsPage(): React.JSX.Element {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings?.lanSharingEnabled])
+  // v2.0 (Study pack): translation-provider status line.
+  const [studyStatus, setStudyStatus] = useState<StudyStatus | null>(null)
+  useEffect(() => {
+    if (typeof window.dovira === 'undefined') return
+    let cancelled = false
+    void window.dovira
+      .studyStatus()
+      .then((s) => {
+        if (!cancelled) setStudyStatus(s)
+      })
+      .catch(() => {
+        if (!cancelled) setStudyStatus(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    settings?.studyModeEnabled,
+    settings?.studyTranslateProvider,
+    settings?.localModelEnabled,
+    settings?.localModelName
+  ])
   const lanPair = async (host: string, port: number): Promise<void> => {
     setLanPairBusy(true)
     setLanPairError(null)
@@ -1935,6 +1959,164 @@ export default function SettingsPage(): React.JSX.Element {
                 <p className="mt-1 text-[12px] text-[var(--muted)]">
                   {t('settings.lanManualHint')}
                 </p>
+              </div>
+            </>
+          )}
+        </section>
+
+        {/* v2.0: Study pack — optional student module. While the
+            toggle is off, this section shows only the toggle and
+            what it does; the Study page/sidebar entry do not exist. */}
+        <section
+          id="settings-study"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-study'}
+        >
+          <div className="settings-head">
+            <h2 className="text-[14px] font-semibold">{t('settings.study')}</h2>
+          </div>
+          <div className="settings-field">
+            <label className="selection-check">
+              <input
+                type="checkbox"
+                checked={settings.studyModeEnabled}
+                onChange={(e) => set({ studyModeEnabled: e.target.checked })}
+                data-testid="settings-study-mode"
+              />
+              <span>{t('settings.studyMode')}</span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.studyModeHint')}</p>
+          </div>
+
+          {settings.studyModeEnabled && (
+            <>
+              <div className="settings-field">
+                <label className="selection-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.studyTranslateBn}
+                    onChange={(e) => set({ studyTranslateBn: e.target.checked })}
+                  />
+                  <span>{t('settings.studyTranslateBn')}</span>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studyTranslateBnHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studyProvider')}
+                  </span>
+                  <select
+                    className="input w-56"
+                    value={settings.studyTranslateProvider}
+                    onChange={(e) =>
+                      set({
+                        studyTranslateProvider: e.target.value as Settings['studyTranslateProvider']
+                      })
+                    }
+                  >
+                    <option value="auto">{t('settings.studyProviderAuto')}</option>
+                    <option value="ollama">{t('settings.studyProviderOllama')}</option>
+                    <option value="gemini">{t('settings.studyProviderGemini')}</option>
+                  </select>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]" data-testid="study-provider-status">
+                  {studyStatus
+                    ? studyStatus.translateReady
+                      ? t('settings.studyProviderReady', {
+                          provider:
+                            studyStatus.translateProvider === 'ollama'
+                              ? t('settings.studyProviderOllama')
+                              : t('settings.studyProviderGemini')
+                        })
+                      : studyStatus.translateBlocker
+                        ? t(studyStatus.translateBlocker)
+                        : ''
+                    : ''}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studySubtitleLang')}
+                  </span>
+                  <input
+                    className="input w-32"
+                    value={settings.studySubtitleLang}
+                    onChange={(e) => set({ studySubtitleLang: e.target.value })}
+                  />
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studySubtitleLangHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studyQuality')}
+                  </span>
+                  <select
+                    className="input w-56"
+                    value={settings.studyQuality}
+                    onChange={(e) => set({ studyQuality: e.target.value })}
+                  >
+                    <option value="">{t('settings.studyQualityDefault')}</option>
+                    {['2160', '1440', '1080', '720', '480', '360'].map((q) => (
+                      <option key={q} value={q}>
+                        {q}p
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="settings-field">
+                <label className="selection-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.studyNotesEnabled}
+                    onChange={(e) => set({ studyNotesEnabled: e.target.checked })}
+                  />
+                  <span>{t('settings.studyNotes')}</span>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studyNotesHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="selection-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.studyAnkiEnabled}
+                    onChange={(e) => set({ studyAnkiEnabled: e.target.checked })}
+                  />
+                  <span>{t('settings.studyAnki')}</span>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studyAnkiHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studyClipPadding')}
+                  </span>
+                  <input
+                    className="input w-32"
+                    type="number"
+                    min={0}
+                    max={120}
+                    value={settings.studyClipPaddingSec}
+                    onChange={(e) => set({ studyClipPaddingSec: Number(e.target.value) })}
+                  />
+                </label>
               </div>
             </>
           )}

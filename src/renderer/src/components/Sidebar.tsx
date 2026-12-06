@@ -7,6 +7,7 @@ import {
   IconAll,
   IconAudio,
   IconBell,
+  IconBook,
   IconChat,
   IconClock,
   IconDisk,
@@ -140,6 +141,18 @@ export default function Sidebar(): React.JSX.Element {
           <IconGlobe size={15} />
           <span className="flex-1 text-left">{t('grabber.title')}</span>
         </button>
+        {/* v2.0: Study pack — rendered ONLY while Study mode is on,
+            so the module leaves zero UI trace when off. */}
+        {settings?.studyModeEnabled && (
+          <button
+            className={`nav-item ${view === 'study' ? 'nav-item-active' : ''}`}
+            onClick={() => setView('study')}
+            data-testid="sidebar-study"
+          >
+            <IconBook size={15} />
+            <span className="flex-1 text-left">{t('study.title')}</span>
+          </button>
+        )}
 
         <div className="sidebar-section">{t('sidebar.sectionCategories')}</div>
         {categoryItem('all', t('category.all'), IconAll, downloads.length)}

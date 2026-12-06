@@ -9,6 +9,7 @@ import AssistantPage from './components/AssistantPage'
 import StatusBar from './components/StatusBar'
 import SettingsPage from './components/SettingsPage'
 import SubscriptionsPage from './components/SubscriptionsPage'
+import StudyPage from './components/StudyPage'
 import AddDownloadDialog from './components/AddDownloadDialog'
 import NameConflictDialog from './components/NameConflictDialog'
 import LanPairDialog from './components/LanPairDialog'
@@ -272,6 +273,10 @@ function App(): React.JSX.Element {
         ) : view === 'subscriptions' ? (
           <div className="flex-1 overflow-y-auto px-4 py-4">
             <SubscriptionsPage />
+          </div>
+        ) : view === 'study' && settings?.studyModeEnabled ? (
+          <div className="flex-1 overflow-y-auto px-4 py-4">
+            <StudyPage />
           </div>
         ) : (
           <>

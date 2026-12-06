@@ -2,6 +2,21 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
+## [2.0.0] - Unreleased
+
+### Added
+
+- Study pack: an optional student module (Settings > Study), off by default — while off, no Study UI exists anywhere and no study work runs. Turning it on adds a Study page for course downloads, clip search, notes and Anki export.
+- Course downloads: paste a course playlist and lectures land in week/module folders parsed from their titles (Week 03, Module 5, Chapter 2, Bangla digits included), with index-prefixed file names. The course view tracks downloaded/total per module and can resume missing lectures.
+- Subtitles for every lecture: sidecar .srt files (human-made first, auto-captions as fallback), with optional Bangla translation written beside the original as .bn.srt. Translation uses a local Ollama/LM Studio model or your own Gemini key; with neither set up, DOVIRA says so instead of faking a translation. Timestamps are preserved exactly.
+- Transcript clip finder: type what was said and DOVIRA finds the moment in the subtitles, then downloads just that part (with a few seconds of padding). Available on the Study page and inside the Add dialog.
+- Notes skeleton: each course video gets a .notes.md with chapter or transcript-section headings, timestamp links back to the video, and space for your own notes.
+- Anki export: flashcards (TSV) from a course or a single lecture. Cards quote the lecture transcript with a timestamp link — extractive, nothing invented.
+
+### Changed
+
+- Database migration v11 adds the courses table and per-download course membership. Inert while Study mode is off.
+
 ## [1.9.0] - Unreleased
 
 ### Added

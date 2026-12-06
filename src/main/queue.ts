@@ -100,6 +100,7 @@ import { GEMINI_KEY_KEYS, loadSecret } from './secretStore.ts'
 import { lanFetchFile } from './lan/lanClient.ts'
 import { safeJoin } from './lan/netUtil.ts'
 import type { LanManager } from './lan/lanManager.ts'
+import type { StudyManager } from './study/studyManager.ts'
 import type { TokenCrypto } from './tokenStore.ts'
 import type { RpcAddOptions, RpcQueuePort, RpcStatusShape } from './rpcServer.ts'
 import type {
@@ -359,6 +360,15 @@ function freshLan(): Pick<
   }
 }
 
+/** v2.0: Study-pack defaults for a fresh DownloadInfo row. */
+function freshStudy(): Pick<DownloadInfo, 'courseId' | 'courseModule' | 'courseIndex'> {
+  return {
+    courseId: null,
+    courseModule: null,
+    courseIndex: null
+  }
+}
+
 /** v1.6: resilience defaults for a fresh DownloadInfo row. */
 function freshResilience(): Pick<
   DownloadInfo,
@@ -475,6 +485,8 @@ export class QueueManager extends EventEmitter {
   private tokenCrypto: TokenCrypto | null = null
   /** v1.9: LAN cache manager (set by index.ts after construction). */
   private lanManager: LanManager | null = null
+  /** v2.0: Study-pack manager (inert while Study mode is off). */
+  private studyManager: StudyManager | null = null
   /** GitHub release digest cache: apiUrl -> assets (per app run). */
   private publisherCache = new Map<string, { name: string; digest: string | null }[]>()
 
@@ -552,6 +564,11 @@ export class QueueManager extends EventEmitter {
   /** v1.9: index.ts hands over the LAN cache manager. */
   setLanManager(mgr: LanManager): void {
     this.lanManager = mgr
+  }
+
+  /** v2.0: index.ts hands over the Study-pack manager. */
+  setStudyManager(mgr: StudyManager): void {
+    this.studyManager = mgr
   }
 
   /** v1.9: one download by id (LAN queue port). */
@@ -1995,7 +2012,8 @@ export class QueueManager extends EventEmitter {
       ...freshEngineDetail(),
       ...freshTorrent(),
       ...freshSignature(),
-      ...freshLan()
+      ...freshLan(),
+      ...freshStudy()
     }
     info.isLocal = this.computeIsLocal(info.url)
     // v1.9: LAN fetch source (dialog chip). A LAN row is a local
@@ -2223,9 +2241,14 @@ export class QueueManager extends EventEmitter {
       ...freshEngineDetail(),
       ...freshTorrent(),
       ...freshSignature(),
-      ...freshLan()
+      ...freshLan(),
+      ...freshStudy()
     }
     info.isLocal = this.computeIsLocal(info.url)
+    // v2.0: Study-pack course membership (course adds only).
+    info.courseId = opts.courseId ?? null
+    info.courseModule = opts.courseModule ?? null
+    info.courseIndex = opts.courseIndex ?? null
     this.db.insertDownload({
       id: info.id,
       url: info.url,
@@ -2245,6 +2268,9 @@ export class QueueManager extends EventEmitter {
       engine: 'ytdlp',
       nameConflict: info.nameConflict,
       isLocal: info.isLocal,
+      courseId: info.courseId,
+      courseModule: info.courseModule,
+      courseIndex: info.courseIndex,
       // Phase 7: remote_id = "<extractor>:<videoId>" (duplicate detection).
       remoteId: opts.videoId && opts.extractor ? `${opts.extractor}:${opts.videoId}` : null,
       formatId: opts.formatId,
@@ -2346,7 +2372,8 @@ export class QueueManager extends EventEmitter {
       ...freshEngineDetail(),
       ...freshTorrent(),
       ...freshSignature(),
-      ...freshLan()
+      ...freshLan(),
+      ...freshStudy()
     }
     info.isLocal = this.computeIsLocal(info.url)
     this.db.insertDownload({
@@ -4199,6 +4226,9 @@ export class QueueManager extends EventEmitter {
     // v1.9: a fresh completion joins the LAN shared index (no-op
     // while sharing is off).
     this.lanManager?.onDownloadCompleted(d)
+    // v2.0: Study-pack post work (notes/translation) — a no-op
+    // while Study mode is off.
+    this.studyManager?.onDownloadCompleted(d)
     // v1.8: final usage flush + gate override cleanup.
     this.flushUsage()
     this.gateOverrides.delete(id)

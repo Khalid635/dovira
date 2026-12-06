@@ -48,12 +48,15 @@ describe('DoviraDb', () => {
       createdAt: (over['createdAt'] as number) ?? 1000,
       remoteId: (over['remoteId'] as string | null) ?? null,
       formatId: (over['formatId'] as string | null) ?? null,
-      completedAt: (over['completedAt'] as number | null) ?? null
+      completedAt: (over['completedAt'] as number | null) ?? null,
+      courseId: (over['courseId'] as string | null) ?? null,
+      courseModule: (over['courseModule'] as string | null) ?? null,
+      courseIndex: (over['courseIndex'] as number | null) ?? null
     })
     return id
   }
 
-  it('fresh db: migrations to v10, settings empty, subscriptions table works', () => {
+  it('fresh db: migrations to v11, settings empty, subscriptions table works', () => {
     assert.equal(db.getSetting('anything'), null)
     assert.deepEqual(db.listDownloads(), [])
     assert.deepEqual(db.listSubscriptions(), [])
@@ -62,7 +65,34 @@ describe('DoviraDb', () => {
       user_version: number
     }
     raw.close()
-    assert.equal(row.user_version, 10)
+    assert.equal(row.user_version, 11)
+  })
+
+  it('v11: courses table + course membership round-trip', () => {
+    db.insertCourse({
+      id: 'c1',
+      url: 'https://example.com/pl',
+      title: 'Course',
+      uploader: 'Teacher',
+      folder: 'Course',
+      quality: '720',
+      subtitles: true,
+      entries: '[]',
+      createdAt: 5000
+    })
+    const c = db.getCourse('c1')
+    assert.ok(c)
+    assert.equal(c.title, 'Course')
+    assert.equal(c.subtitles, true)
+    assert.equal(db.findCourseByUrl('https://example.com/pl')?.id, 'c1')
+    insertMinimal({ id: 'lec-1', courseId: 'c1', courseModule: 'Week 01', courseIndex: 1 })
+    const d = db.getDownload('lec-1')
+    assert.equal(d?.courseId, 'c1')
+    assert.equal(d?.courseModule, 'Week 01')
+    assert.equal(d?.courseIndex, 1)
+    assert.equal(db.listCourseDownloads('c1').length, 1)
+    db.deleteCourse('c1')
+    assert.equal(db.getCourse('c1'), null)
   })
 
   it('insert + get round-trip: defaults (engine aria2, sortOrder=createdAt, pinned false)', () => {

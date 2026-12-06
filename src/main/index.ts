@@ -21,6 +21,7 @@ import { registerIpc } from './ipc.ts'
 import { LocalApiServer } from './localApi.ts'
 import { RpcServer } from './rpcServer.ts'
 import { LanManager } from './lan/lanManager.ts'
+import { StudyManager } from './study/studyManager.ts'
 import { loadOrCreateRpcToken, regenerateRpcToken } from './secretStore.ts'
 import type { TokenCrypto } from './tokenStore.ts'
 import type { RpcStatus } from './types.ts'
@@ -61,6 +62,8 @@ let localApi: LocalApiServer | null = null
 let rpcServer: RpcServer | null = null
 /** v1.9: LAN hostel cache manager (inert while sharing is off). */
 let lanManager: LanManager | null = null
+/** v2.0: Study-pack manager (inert while Study mode is off). */
+let studyManager: StudyManager | null = null
 let rpcUserData = ''
 
 /** safeStorage adapter (DPAPI on Windows) — same shape as localApi's. */
@@ -621,6 +624,25 @@ app.whenReady().then(() => {
     }
   })
   queue.setLanManager(lanManager)
+  // v2.0: Study pack — inert until Settings turns Study mode on.
+  studyManager = new StudyManager({
+    db,
+    settings,
+    queue,
+    ytdlp,
+    tokenCrypto: makeTokenCrypto(),
+    toast: (t) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:toast', t)
+      }
+    },
+    onCoursesChanged: () => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:study:courses')
+      }
+    }
+  })
+  queue.setStudyManager(studyManager)
   rpcUserData = userData
   // Fix 2(a): resume rows left 'queued' by a previous session. The
   // constructor deliberately never pumps (tests construct a second
@@ -770,6 +792,8 @@ app.whenReady().then(() => {
     getImpersonateStatus,
     // v1.9: LAN hostel cache manager (Settings > LAN sharing).
     lanManager,
+    // v2.0: Study-pack manager (Settings > Study + Study page).
+    studyManager,
     // v1.8: RPC status + token regeneration for Settings > Automation.
     getRpcStatus: () => rpcStatus(),
     regenerateRpcToken: () => {

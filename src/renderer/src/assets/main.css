@@ -210,6 +210,13 @@ body {
   cursor: default;
 }
 
+/* v2.0: compact button for dense rows (Study page lecture actions). */
+.btn-small {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
 .btn-primary {
   background: var(--accent-fill);
   border-color: var(--accent-fill);

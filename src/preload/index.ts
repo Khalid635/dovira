@@ -22,6 +22,10 @@ import type {
   LanShareInfo,
   LanStatus,
   LanTorrentOffer,
+  CourseInfo,
+  CoursePlan,
+  StudyStatus,
+  TranscriptSearchResult,
   PlainFileInfo,
   PlaylistInfo,
   ProgressEvent,
@@ -167,6 +171,32 @@ export interface DoviraAPI {
   lanStopShare(id: string): Promise<boolean>
   onLanStatus(cb: () => void): () => void
   onLanPairRequest(cb: (req: LanPairRequest) => void): () => void
+  // v2.0 (Study pack) — every call refuses while Study mode is off.
+  studyStatus(): Promise<StudyStatus>
+  studyPlanCourse(url: string): Promise<{ ok: boolean; plan?: CoursePlan; error?: string }>
+  studyAddCourse(
+    url: string,
+    selectedIndexes: number[] | null,
+    opts?: { quality?: string; subtitles?: boolean }
+  ): Promise<{ ok: boolean; courseId?: string; added?: number; error?: string }>
+  studyListCourses(): Promise<CourseInfo[]>
+  studyResumeCourse(id: string): Promise<{ ok: boolean; added?: number; error?: string }>
+  studyRemoveCourse(id: string): Promise<{ ok: boolean }>
+  studySearchTranscript(url: string, query: string): Promise<TranscriptSearchResult>
+  studyAddClip(
+    url: string,
+    start: number,
+    end: number
+  ): Promise<{ ok: boolean; id?: string; error?: string }>
+  studyTranslate(id: string): Promise<{ ok: boolean; translated?: number; error?: string }>
+  studyReadNotes(
+    id: string
+  ): Promise<{ ok: boolean; markdown?: string; path?: string; error?: string }>
+  studyExportAnki(target: {
+    courseId?: string
+    downloadId?: string
+  }): Promise<{ ok: boolean; path?: string; cards?: number; error?: string }>
+  onStudyCourses(cb: () => void): () => void
   // Phase 7 (v1.0): Smart features.
   smartCategorize(input: {
     filename: string
@@ -347,6 +377,25 @@ const api: DoviraAPI = {
     ipcRenderer.invoke('dovira:lan:createShare', id, minutes),
   lanShareStatus: (id: string) => ipcRenderer.invoke('dovira:lan:shareStatus', id),
   lanStopShare: (id: string) => ipcRenderer.invoke('dovira:lan:stopShare', id),
+  // v2.0 (Study pack).
+  studyStatus: () => ipcRenderer.invoke('dovira:study:status'),
+  studyPlanCourse: (url: string) => ipcRenderer.invoke('dovira:study:planCourse', url),
+  studyAddCourse: (
+    url: string,
+    selectedIndexes: number[] | null,
+    opts?: { quality?: string; subtitles?: boolean }
+  ) => ipcRenderer.invoke('dovira:study:addCourse', url, selectedIndexes, opts),
+  studyListCourses: () => ipcRenderer.invoke('dovira:study:listCourses'),
+  studyResumeCourse: (id: string) => ipcRenderer.invoke('dovira:study:resumeCourse', id),
+  studyRemoveCourse: (id: string) => ipcRenderer.invoke('dovira:study:removeCourse', id),
+  studySearchTranscript: (url: string, query: string) =>
+    ipcRenderer.invoke('dovira:study:searchTranscript', url, query),
+  studyAddClip: (url: string, start: number, end: number) =>
+    ipcRenderer.invoke('dovira:study:addClip', url, start, end),
+  studyTranslate: (id: string) => ipcRenderer.invoke('dovira:study:translate', id),
+  studyReadNotes: (id: string) => ipcRenderer.invoke('dovira:study:readNotes', id),
+  studyExportAnki: (target: { courseId?: string; downloadId?: string }) =>
+    ipcRenderer.invoke('dovira:study:exportAnki', target),
   // Phase 7 (v1.0): Smart features.
   smartCategorize: (input) => ipcRenderer.invoke('dovira:smart:categorize', input),
   smartSuggestName: (input) => ipcRenderer.invoke('dovira:smart:suggestName', input),
@@ -401,6 +450,7 @@ const api: DoviraAPI = {
     subscribe<SchedulerCountdown | null>('dovira:scheduler:countdown', cb),
   onClipboardLink: (cb) => subscribe<string>('dovira:clipboard:link', cb),
   onLanStatus: (cb) => subscribe<undefined>('dovira:lan:status', cb),
+  onStudyCourses: (cb) => subscribe<undefined>('dovira:study:courses', cb),
   onLanPairRequest: (cb) => subscribe<LanPairRequest>('dovira:lan:pair-request', cb),
   onProgress: (cb) => subscribe<ProgressEvent>('dovira:download:progress', cb),
   onStatus: (cb) => subscribe<StatusEvent>('dovira:download:status', cb),

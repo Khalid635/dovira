@@ -11,8 +11,17 @@
 const TIMEOUT_MS = 10_000
 const MODEL = 'gemini-2.5-flash'
 
-/** One prompt to Gemini. Returns the raw text, or null on any failure. */
-export async function askGemini(apiKey: string, prompt: string): Promise<string | null> {
+/**
+ * One prompt to Gemini. Returns the raw text, or null on any
+ * failure. v2.0: subtitle translation batches need a larger
+ * output budget and a longer timeout than a rule parse — both
+ * stay bounded and caller-chosen.
+ */
+export async function askGemini(
+  apiKey: string,
+  prompt: string,
+  opts?: { maxOutputTokens?: number; timeoutMs?: number }
+): Promise<string | null> {
   if (!apiKey) return null
   try {
     const res = await fetch(
@@ -22,9 +31,12 @@ export async function askGemini(apiKey: string, prompt: string): Promise<string 
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0, maxOutputTokens: 512 }
+          generationConfig: {
+            temperature: 0,
+            maxOutputTokens: opts?.maxOutputTokens ?? 512
+          }
         }),
-        signal: AbortSignal.timeout(TIMEOUT_MS)
+        signal: AbortSignal.timeout(opts?.timeoutMs ?? TIMEOUT_MS)
       }
     )
     if (!res.ok) return null

@@ -56,9 +56,38 @@ interface DownloadRow {
   lan_hash: string | null
   lan_files: string | null
   torrent_infohash: string | null
+  course_id: string | null
+  course_module: string | null
+  course_index: number | null
   created_at: number
   started_at: number | null
   completed_at: number | null
+}
+
+interface CourseDbRow {
+  id: string
+  url: string
+  title: string
+  uploader: string | null
+  folder: string
+  quality: string
+  subtitles: number
+  entries: string
+  created_at: number
+}
+
+function rowToCourse(row: CourseDbRow): CourseRow {
+  return {
+    id: row.id,
+    url: row.url,
+    title: row.title,
+    uploader: row.uploader,
+    folder: row.folder,
+    quality: row.quality ?? '',
+    subtitles: row.subtitles === 1,
+    entries: row.entries ?? '[]',
+    createdAt: row.created_at
+  }
 }
 
 interface SubscriptionRow {
@@ -115,6 +144,10 @@ export interface DownloadInsert {
   lanHash?: string | null
   lanFiles?: string | null
   torrentInfoHash?: string | null
+  /** v2.0: Study-pack course membership. */
+  courseId?: string | null
+  courseModule?: string | null
+  courseIndex?: number | null
   createdAt: number
   startedAt?: number | null
   completedAt?: number | null
@@ -169,6 +202,23 @@ export interface DownloadPatch {
   lanHash?: string | null
   lanFiles?: string | null
   torrentInfoHash?: string | null
+  /** v2.0: Study-pack course membership. */
+  courseId?: string | null
+  courseModule?: string | null
+  courseIndex?: number | null
+}
+
+/** v2.0: one persisted course (the plan lives in `entries` JSON). */
+export interface CourseRow {
+  id: string
+  url: string
+  title: string
+  uploader: string | null
+  folder: string
+  quality: string
+  subtitles: boolean
+  entries: string
+  createdAt: number
 }
 
 /**
@@ -339,6 +389,31 @@ const MIGRATIONS: { version: number; sql: string }[] = [
         download_count INTEGER NOT NULL DEFAULT 0
       );
     `
+  },
+  {
+    // v2.0 (Study pack): course membership per download (course id,
+    // module label, playlist position) + the courses table holding
+    // the persisted plan (entries JSON) so a course can resume
+    // missing lectures after a restart. Inert while Study mode is
+    // off — no rows are ever written.
+    version: 11,
+    sql: `
+      ALTER TABLE downloads ADD COLUMN course_id TEXT;
+      ALTER TABLE downloads ADD COLUMN course_module TEXT;
+      ALTER TABLE downloads ADD COLUMN course_index INTEGER;
+      CREATE INDEX IF NOT EXISTS idx_downloads_course ON downloads(course_id);
+      CREATE TABLE IF NOT EXISTS courses (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        uploader TEXT,
+        folder TEXT NOT NULL,
+        quality TEXT NOT NULL DEFAULT '',
+        subtitles INTEGER NOT NULL DEFAULT 1,
+        entries TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL
+      );
+    `
   }
 ]
 
@@ -417,7 +492,10 @@ function rowToInfo(row: DownloadRow): DownloadInfo {
     lanPeerName: row.lan_peer_name ?? null,
     lanHash: row.lan_hash ?? null,
     lanFiles: parseLanFiles(row.lan_files),
-    torrentInfoHash: row.torrent_infohash ?? null
+    torrentInfoHash: row.torrent_infohash ?? null,
+    courseId: row.course_id ?? null,
+    courseModule: row.course_module ?? null,
+    courseIndex: row.course_index ?? null
   }
 }
 
@@ -556,8 +634,9 @@ export class DoviraDb {
            ytdlp_state, sort_order, speed_limit_kbps, pinned, created_at, started_at, completed_at,
            category, sha256, sha256_checked_at, name_conflict, connections_override,
            torrent_selection_pending, torrent_files, torrent_selection, is_local,
-           lan_peer_id, lan_peer_name, lan_hash, lan_files, torrent_infohash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           lan_peer_id, lan_peer_name, lan_hash, lan_files, torrent_infohash,
+           course_id, course_module, course_index)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         d.id,
@@ -599,7 +678,10 @@ export class DoviraDb {
         d.lanPeerName ?? null,
         d.lanHash ?? null,
         d.lanFiles ?? null,
-        d.torrentInfoHash ?? null
+        d.torrentInfoHash ?? null,
+        d.courseId ?? null,
+        d.courseModule ?? null,
+        d.courseIndex ?? null
       )
   }
 
@@ -647,7 +729,10 @@ export class DoviraDb {
       ['lanPeerName', 'lan_peer_name'],
       ['lanHash', 'lan_hash'],
       ['lanFiles', 'lan_files'],
-      ['torrentInfoHash', 'torrent_infohash']
+      ['torrentInfoHash', 'torrent_infohash'],
+      ['courseId', 'course_id'],
+      ['courseModule', 'course_module'],
+      ['courseIndex', 'course_index']
     ]
     for (const [key, col] of map) {
       if (patch[key] !== undefined) {
@@ -909,6 +994,66 @@ export class DoviraDb {
 
   deleteSubscription(id: string): void {
     this.db.prepare('DELETE FROM subscriptions WHERE id = ?').run(id)
+  }
+
+  // ---------------------------------------------------------------
+  // v2.0 (Study pack): persisted courses. The plan (entries JSON)
+  // is stored so missing lectures can be re-added on resume.
+  // ---------------------------------------------------------------
+
+  listCourses(): CourseRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM courses ORDER BY created_at ASC')
+      .all() as unknown as CourseDbRow[]
+    return rows.map(rowToCourse)
+  }
+
+  getCourse(id: string): CourseRow | null {
+    const row = this.db.prepare('SELECT * FROM courses WHERE id = ?').get(id) as unknown as
+      CourseDbRow | undefined
+    return row ? rowToCourse(row) : null
+  }
+
+  findCourseByUrl(url: string): CourseRow | null {
+    const row = this.db.prepare('SELECT * FROM courses WHERE url = ?').get(url) as unknown as
+      CourseDbRow | undefined
+    return row ? rowToCourse(row) : null
+  }
+
+  insertCourse(c: CourseRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO courses
+          (id, url, title, uploader, folder, quality, subtitles, entries, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        c.id,
+        c.url,
+        c.title,
+        c.uploader,
+        c.folder,
+        c.quality,
+        c.subtitles ? 1 : 0,
+        c.entries,
+        c.createdAt
+      )
+  }
+
+  updateCourseEntries(id: string, entries: string): void {
+    this.db.prepare('UPDATE courses SET entries = ? WHERE id = ?').run(entries, id)
+  }
+
+  deleteCourse(id: string): void {
+    this.db.prepare('DELETE FROM courses WHERE id = ?').run(id)
+  }
+
+  /** Downloads belonging to one course (progress derivation). */
+  listCourseDownloads(courseId: string): DownloadInfo[] {
+    const rows = this.db
+      .prepare('SELECT * FROM downloads WHERE course_id = ? ORDER BY course_index ASC')
+      .all(courseId) as unknown as DownloadRow[]
+    return rows.map(rowToInfo)
   }
 
   setSetting(key: string, value: string): void {
