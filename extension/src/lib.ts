@@ -177,60 +177,90 @@ export function isSpaVideoHost(url: string): boolean {
 }
 
 /**
+ * How directly a URL points at a watchable video: 0 = the video page
+ * itself (watch / reel / videos), 1 = a post page that carries the
+ * video (Facebook feed permalinks — yt-dlp resolves the video from
+ * the post), null = not a media page. Known SPA hosts must match
+ * their patterns; any other host counts at rank 0 when the URL goes
+ * past the bare origin.
+ *
+ * Facebook feed video posts permalink to /posts/<id> (the timestamp
+ * anchor), /groups/<id>/permalink/<id>, or story.php?story_fbid= —
+ * never to /videos/<id> unless the post is a video upload — so
+ * post-level URLs must resolve, ranked below direct video links
+ * when both sit in the same post (2026-12-06: feed video posts
+ * could not be downloaded at all, reels worked).
+ */
+export function videoPageUrlRank(url: string): 0 | 1 | null {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return null
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+  if (isBareOriginUrl(url)) return null
+  const h = u.hostname
+  const path = u.pathname
+  if (hostIs(h, 'fb.watch')) return path.length > 1 ? 0 : null
+  if (hostIs(h, 'facebook.com')) {
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return 0
+    if (/^\/watch\/(live|v)\//.test(path)) return 0
+    if (/^\/reel\/[^/]+/.test(path)) return 0
+    if (/\/videos\/\d+/.test(path)) return 0
+    if (/^\/share\/(r|v)\//.test(path)) return 0
+    if (/\/posts\/[^/?#]+/.test(path)) return 1
+    if (/\/permalink\/\d+/.test(path)) return 1
+    if (/^\/(story|permalink)\.php$/.test(path) && u.searchParams.has('story_fbid')) return 1
+    if (/^\/share\/p\//.test(path)) return 1
+    return null
+  }
+  if (hostIs(h, 'instagram.com')) return /^\/(reel|reels|p|tv)\/[^/]+/.test(path) ? 0 : null
+  if (hostIs(h, 'youtu.be')) return path.length > 1 ? 0 : null
+  if (hostIs(h, 'youtube.com')) {
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return 0
+    if (/^\/(shorts|live)\/[^/]+/.test(path)) return 0
+    return null
+  }
+  if (hostIs(h, 'tiktok.com')) {
+    if (/\/video\/\d+/.test(path)) return 0
+    if (/^\/@[^/]+\/(video|photo)\/\d+/.test(path)) return 0
+    if (/^\/(v|t)\//.test(path)) return 0
+    return null
+  }
+  if (hostIs(h, 'x.com') || hostIs(h, 'twitter.com')) return /\/status\/\d+/.test(path) ? 0 : null
+  if (hostIs(h, 'reddit.com')) return /\/comments\/[a-z0-9]+/.test(path) ? 0 : null
+  if (hostIs(h, 'vimeo.com')) return /^\/\d+/.test(path) || /\/video\/\d+/.test(path) ? 0 : null
+  if (hostIs(h, 'dai.ly')) return path.length > 1 ? 0 : null
+  if (hostIs(h, 'dailymotion.com')) return /^\/video\/[^/]+/.test(path) ? 0 : null
+  if (hostIs(h, 'twitch.tv')) {
+    if (/^\/videos\/\d+/.test(path)) return 0
+    if (/\/clip\//.test(path)) return 0
+    if (h.startsWith('clips.') && path.length > 1) return 0
+    return null
+  }
+  // Generic page: anything past the bare origin can be a media page.
+  return path.length > 1 || u.search !== '' ? 0 : null
+}
+
+/**
  * Does this URL point at a watchable media page (not a feed, profile,
  * or homepage)? Known SPA hosts must match their video patterns;
  * any other host counts when the URL goes past the bare origin.
  */
 export function isVideoPageUrl(url: string): boolean {
-  let u: URL
-  try {
-    u = new URL(url)
-  } catch {
-    return false
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-  if (isBareOriginUrl(url)) return false
-  const h = u.hostname
-  const path = u.pathname
-  if (hostIs(h, 'fb.watch')) return path.length > 1
-  if (hostIs(h, 'facebook.com')) {
-    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
-    if (/^\/watch\/(live|v)\//.test(path)) return true
-    if (/^\/reel\/[^/]+/.test(path)) return true
-    if (/\/videos\/\d+/.test(path)) return true
-    if (/^\/share\/(r|v)\//.test(path)) return true
-    return false
-  }
-  if (hostIs(h, 'instagram.com')) return /^\/(reel|reels|p|tv)\/[^/]+/.test(path)
-  if (hostIs(h, 'youtu.be')) return path.length > 1
-  if (hostIs(h, 'youtube.com')) {
-    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
-    if (/^\/(shorts|live)\/[^/]+/.test(path)) return true
-    return false
-  }
-  if (hostIs(h, 'tiktok.com')) {
-    if (/\/video\/\d+/.test(path)) return true
-    if (/^\/@[^/]+\/(video|photo)\/\d+/.test(path)) return true
-    if (/^\/(v|t)\//.test(path)) return true
-    return false
-  }
-  if (hostIs(h, 'x.com') || hostIs(h, 'twitter.com')) return /\/status\/\d+/.test(path)
-  if (hostIs(h, 'reddit.com')) return /\/comments\/[a-z0-9]+/.test(path)
-  if (hostIs(h, 'vimeo.com')) return /^\/\d+/.test(path) || /\/video\/\d+/.test(path)
-  if (hostIs(h, 'dai.ly')) return path.length > 1
-  if (hostIs(h, 'dailymotion.com')) return /^\/video\/[^/]+/.test(path)
-  if (hostIs(h, 'twitch.tv')) {
-    if (/^\/videos\/\d+/.test(path)) return true
-    if (/\/clip\//.test(path)) return true
-    if (h.startsWith('clips.') && path.length > 1) return true
-    return false
-  }
-  // Generic page: anything past the bare origin can be a media page.
-  return path.length > 1 || u.search !== ''
+  return videoPageUrlRank(url) !== null
 }
 
 export interface VideoPageCandidates {
   pageUrl: string
+  /**
+   * Anchor hrefs inside the clicked video's own post card (feed
+   * layouts), nearest first. Checked before anchorHrefs: a neighbor
+   * post's direct video link must never beat the clicked post's
+   * permalink.
+   */
+  postAnchorHrefs?: (string | null | undefined)[]
   /** Anchor hrefs near the clicked video, nearest first. */
   anchorHrefs?: (string | null | undefined)[]
   ogUrl?: string | null
@@ -250,19 +280,35 @@ function sameSiteFamily(a: string, b: string): boolean {
 /**
  * Resolve the canonical media page URL for a clicked video. Order:
  * the page URL itself when it already points at the video (SPA hosts
- * must match their video pattern), then the nearest same-site anchor
- * that matches a video pattern, then og:url / canonical, then a
- * Facebook data-video-id. On generic sites the page URL is trusted
- * whenever it goes past the bare origin. Returns null when nothing
- * resolves — the caller must not send a bare origin instead.
+ * must match their video pattern), then anchors inside the clicked
+ * post card, then other nearby anchors — within each tier the most
+ * direct video link wins (videoPageUrlRank; ties keep list order,
+ * nearest first) — then og:url / canonical, then a Facebook
+ * data-video-id. On generic sites the page URL is trusted whenever
+ * it goes past the bare origin. Returns null when nothing resolves
+ * — the caller must not send a bare origin instead.
  */
 export function resolveVideoPageUrl(c: VideoPageCandidates): string | null {
   const page = c.pageUrl
   const spa = isSpaVideoHost(page)
   if (spa && isVideoPageUrl(page)) return page
-  for (const href of c.anchorHrefs ?? []) {
-    if (href && isVideoPageUrl(href) && sameSiteFamily(href, page)) return href
+  const pick = (hrefs: (string | null | undefined)[] | undefined): string | null => {
+    let best: string | null = null
+    let bestRank = Number.POSITIVE_INFINITY
+    for (const href of hrefs ?? []) {
+      if (!href || !sameSiteFamily(href, page)) continue
+      const rank = videoPageUrlRank(href)
+      if (rank === null || rank >= bestRank) continue
+      best = href
+      bestRank = rank
+      if (rank === 0) break
+    }
+    return best
   }
+  const fromPost = pick(c.postAnchorHrefs)
+  if (fromPost) return fromPost
+  const fromAnchors = pick(c.anchorHrefs)
+  if (fromAnchors) return fromAnchors
   for (const meta of [c.ogUrl, c.canonicalUrl]) {
     if (meta && isVideoPageUrl(meta) && sameSiteFamily(meta, page)) return meta
   }

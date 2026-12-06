@@ -121,51 +121,63 @@ function isSpaVideoHost(url: string): boolean {
   }
 }
 
-function isVideoPageUrl(url: string): boolean {
+// Mirror of lib.ts videoPageUrlRank — keep in sync (drift-guarded).
+// Rank 0 = the video page itself, 1 = a Facebook post page carrying
+// the video (feed permalinks: /posts/<id>, story.php?story_fbid=),
+// null = not a media page.
+function videoPageUrlRank(url: string): 0 | 1 | null {
   let u: URL
   try {
     u = new URL(url)
   } catch {
-    return false
+    return null
   }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-  if (isBareOriginUrl(url)) return false
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+  if (isBareOriginUrl(url)) return null
   const h = u.hostname
   const path = u.pathname
-  if (hostIs(h, 'fb.watch')) return path.length > 1
+  if (hostIs(h, 'fb.watch')) return path.length > 1 ? 0 : null
   if (hostIs(h, 'facebook.com')) {
-    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
-    if (/^\/watch\/(live|v)\//.test(path)) return true
-    if (/^\/reel\/[^/]+/.test(path)) return true
-    if (/\/videos\/\d+/.test(path)) return true
-    if (/^\/share\/(r|v)\//.test(path)) return true
-    return false
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return 0
+    if (/^\/watch\/(live|v)\//.test(path)) return 0
+    if (/^\/reel\/[^/]+/.test(path)) return 0
+    if (/\/videos\/\d+/.test(path)) return 0
+    if (/^\/share\/(r|v)\//.test(path)) return 0
+    if (/\/posts\/[^/?#]+/.test(path)) return 1
+    if (/\/permalink\/\d+/.test(path)) return 1
+    if (/^\/(story|permalink)\.php$/.test(path) && u.searchParams.has('story_fbid')) return 1
+    if (/^\/share\/p\//.test(path)) return 1
+    return null
   }
-  if (hostIs(h, 'instagram.com')) return /^\/(reel|reels|p|tv)\/[^/]+/.test(path)
-  if (hostIs(h, 'youtu.be')) return path.length > 1
+  if (hostIs(h, 'instagram.com')) return /^\/(reel|reels|p|tv)\/[^/]+/.test(path) ? 0 : null
+  if (hostIs(h, 'youtu.be')) return path.length > 1 ? 0 : null
   if (hostIs(h, 'youtube.com')) {
-    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return true
-    if (/^\/(shorts|live)\/[^/]+/.test(path)) return true
-    return false
+    if (/^\/watch\/?$/.test(path) && u.searchParams.has('v')) return 0
+    if (/^\/(shorts|live)\/[^/]+/.test(path)) return 0
+    return null
   }
   if (hostIs(h, 'tiktok.com')) {
-    if (/\/video\/\d+/.test(path)) return true
-    if (/^\/@[^/]+\/(video|photo)\/\d+/.test(path)) return true
-    if (/^\/(v|t)\//.test(path)) return true
-    return false
+    if (/\/video\/\d+/.test(path)) return 0
+    if (/^\/@[^/]+\/(video|photo)\/\d+/.test(path)) return 0
+    if (/^\/(v|t)\//.test(path)) return 0
+    return null
   }
-  if (hostIs(h, 'x.com') || hostIs(h, 'twitter.com')) return /\/status\/\d+/.test(path)
-  if (hostIs(h, 'reddit.com')) return /\/comments\/[a-z0-9]+/.test(path)
-  if (hostIs(h, 'vimeo.com')) return /^\/\d+/.test(path) || /\/video\/\d+/.test(path)
-  if (hostIs(h, 'dai.ly')) return path.length > 1
-  if (hostIs(h, 'dailymotion.com')) return /^\/video\/[^/]+/.test(path)
+  if (hostIs(h, 'x.com') || hostIs(h, 'twitter.com')) return /\/status\/\d+/.test(path) ? 0 : null
+  if (hostIs(h, 'reddit.com')) return /\/comments\/[a-z0-9]+/.test(path) ? 0 : null
+  if (hostIs(h, 'vimeo.com')) return /^\/\d+/.test(path) || /\/video\/\d+/.test(path) ? 0 : null
+  if (hostIs(h, 'dai.ly')) return path.length > 1 ? 0 : null
+  if (hostIs(h, 'dailymotion.com')) return /^\/video\/[^/]+/.test(path) ? 0 : null
   if (hostIs(h, 'twitch.tv')) {
-    if (/^\/videos\/\d+/.test(path)) return true
-    if (/\/clip\//.test(path)) return true
-    if (h.startsWith('clips.') && path.length > 1) return true
-    return false
+    if (/^\/videos\/\d+/.test(path)) return 0
+    if (/\/clip\//.test(path)) return 0
+    if (h.startsWith('clips.') && path.length > 1) return 0
+    return null
   }
-  return path.length > 1 || u.search !== ''
+  return path.length > 1 || u.search !== '' ? 0 : null
+}
+
+function isVideoPageUrl(url: string): boolean {
+  return videoPageUrlRank(url) !== null
 }
 
 function sameSiteFamily(a: string, b: string): boolean {
@@ -178,6 +190,7 @@ function sameSiteFamily(a: string, b: string): boolean {
 
 interface VideoPageCandidates {
   pageUrl: string
+  postAnchorHrefs?: (string | null | undefined)[]
   anchorHrefs?: (string | null | undefined)[]
   ogUrl?: string | null
   canonicalUrl?: string | null
@@ -188,9 +201,23 @@ function resolveVideoPageUrl(c: VideoPageCandidates): string | null {
   const page = c.pageUrl
   const spa = isSpaVideoHost(page)
   if (spa && isVideoPageUrl(page)) return page
-  for (const href of c.anchorHrefs ?? []) {
-    if (href && isVideoPageUrl(href) && sameSiteFamily(href, page)) return href
+  const pick = (hrefs: (string | null | undefined)[] | undefined): string | null => {
+    let best: string | null = null
+    let bestRank = Number.POSITIVE_INFINITY
+    for (const href of hrefs ?? []) {
+      if (!href || !sameSiteFamily(href, page)) continue
+      const rank = videoPageUrlRank(href)
+      if (rank === null || rank >= bestRank) continue
+      best = href
+      bestRank = rank
+      if (rank === 0) break
+    }
+    return best
   }
+  const fromPost = pick(c.postAnchorHrefs)
+  if (fromPost) return fromPost
+  const fromAnchors = pick(c.anchorHrefs)
+  if (fromAnchors) return fromAnchors
   for (const meta of [c.ogUrl, c.canonicalUrl]) {
     if (meta && isVideoPageUrl(meta) && sameSiteFamily(meta, page)) return meta
   }
@@ -222,10 +249,45 @@ function pickVideoDownloadUrl(srcs: (string | null | undefined)[], pageUrl: stri
 }
 
 /**
+ * The post card enclosing an element on a feed layout (Facebook
+ * role=article / FeedUnit pagelets, generic <article>). Permalink
+ * resolution scopes to this container: on a news feed the clicked
+ * video's own timestamp permalink sits inside its post card, while
+ * the feed-level ancestors also hold every neighbor post's links.
+ */
+function findPostContainer(el: Element): Element | null {
+  return (
+    el.closest('[role="article"]') ??
+    el.closest('[data-pagelet^="FeedUnit"]') ??
+    el.closest('article')
+  )
+}
+
+/**
+ * Permalink anchors inside the clicked video's own post card — the
+ * timestamp link (/posts/<id>, story.php) and any direct video link
+ * the post carries. This tier resolves before the wider ancestor
+ * walk, so a neighbor post's /videos/ link can never beat the
+ * clicked post's own permalink (2026-12-06 feed report).
+ */
+function collectPostAnchorHrefs(video: HTMLVideoElement): string[] {
+  const container = findPostContainer(video)
+  if (!container) return []
+  const out: string[] = []
+  for (const a of container.querySelectorAll('a[href]')) {
+    const href = (a as HTMLAnchorElement).href
+    if (href && isVideoPageUrl(href) && !out.includes(href)) out.push(href)
+    if (out.length >= 24) break
+  }
+  return out
+}
+
+/**
  * Anchor hrefs around the clicked video, nearest first: the wrapping
- * link, then each ancestor's subtree in turn. On SPA feeds the video
- * card's own permalink is the closest matching anchor, so the clicked
- * video resolves — not the first video on the page.
+ * link, then each ancestor's subtree in turn. Anchors belonging to a
+ * DIFFERENT post card are skipped — once the walk reaches feed-level
+ * ancestors, neighboring posts' permalinks are in scope and would
+ * resolve the wrong video.
  */
 function collectAnchorHrefs(video: HTMLVideoElement): string[] {
   const out: string[] = []
@@ -235,7 +297,10 @@ function collectAnchorHrefs(video: HTMLVideoElement): string[] {
   for (let depth = 0; depth < 12 && el; depth++) {
     for (const a of el.querySelectorAll('a[href]')) {
       const href = (a as HTMLAnchorElement).href
-      if (href && isVideoPageUrl(href) && !out.includes(href)) out.push(href)
+      if (!href || !isVideoPageUrl(href) || out.includes(href)) continue
+      const owner = findPostContainer(a)
+      if (owner && !owner.contains(video)) continue
+      out.push(href)
       if (out.length >= 24) return out
     }
     el = el.parentElement
@@ -272,6 +337,7 @@ async function resolveClickUrl(video: HTMLVideoElement): Promise<string | null> 
   // SPA root / feed: resolve the clicked video's permalink from the DOM.
   const resolved = resolveVideoPageUrl({
     pageUrl: location.href,
+    postAnchorHrefs: collectPostAnchorHrefs(video),
     anchorHrefs: collectAnchorHrefs(video),
     ogUrl: metaContent('meta[property="og:url"]'),
     canonicalUrl: metaContent('link[rel="canonical"]'),

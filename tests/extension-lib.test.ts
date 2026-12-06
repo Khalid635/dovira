@@ -18,7 +18,8 @@ import {
   isVideoPageUrl,
   pickSniffedMediaUrl,
   pickVideoDownloadUrl,
-  resolveVideoPageUrl
+  resolveVideoPageUrl,
+  videoPageUrlRank
 } from '../extension/src/lib.ts'
 
 /**
@@ -263,6 +264,85 @@ describe('extension lib — takeover URL resolution (2026-12-06 FB origin bug)',
     )
   })
 
+  it('FB feed post permalinks are video pages (posts/permalink/story/share-p)', () => {
+    const yes = [
+      'https://www.facebook.com/SomePage/posts/123456789',
+      'https://www.facebook.com/SomePage/posts/pfbid0AbCdEf123',
+      'https://www.facebook.com/groups/123456/posts/789012',
+      'https://www.facebook.com/groups/123456/permalink/789012/',
+      'https://www.facebook.com/story.php?story_fbid=111222&id=333444',
+      'https://www.facebook.com/permalink.php?story_fbid=111222&id=333444',
+      'https://www.facebook.com/share/p/abc123/'
+    ]
+    for (const u of yes) assert.equal(isVideoPageUrl(u), true, u)
+    const no = [
+      'https://www.facebook.com/SomePage/posts',
+      'https://www.facebook.com/SomePage/about',
+      'https://www.facebook.com/groups/123456',
+      'https://www.facebook.com/story.php?id=333444',
+      'https://www.facebook.com/photo.php?fbid=111222'
+    ]
+    for (const u of no) assert.equal(isVideoPageUrl(u), false, u)
+  })
+
+  it('videoPageUrlRank: direct video links outrank post permalinks', () => {
+    assert.equal(videoPageUrlRank('https://www.facebook.com/Page/videos/222'), 0)
+    assert.equal(videoPageUrlRank('https://www.facebook.com/watch?v=42'), 0)
+    assert.equal(videoPageUrlRank('https://www.facebook.com/reel/987'), 0)
+    assert.equal(videoPageUrlRank('https://www.facebook.com/Page/posts/123'), 1)
+    assert.equal(videoPageUrlRank('https://www.facebook.com/story.php?story_fbid=1&id=2'), 1)
+    assert.equal(videoPageUrlRank('https://www.facebook.com/Page'), null)
+    assert.equal(videoPageUrlRank('https://www.facebook.com/'), null)
+    assert.equal(videoPageUrlRank('https://www.youtube.com/watch?v=abc'), 0)
+    assert.equal(videoPageUrlRank('https://example.com/story'), 0)
+    assert.equal(videoPageUrlRank('https://example.com/'), null)
+  })
+
+  it('FB feed: clicked post permalink beats a neighbor direct video link', () => {
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        postAnchorHrefs: ['https://www.facebook.com/PageA/posts/pfbidA'],
+        anchorHrefs: ['https://www.facebook.com/PageB/videos/222']
+      }),
+      'https://www.facebook.com/PageA/posts/pfbidA'
+    )
+  })
+
+  it('FB feed: within the clicked post, /videos/ beats /posts/', () => {
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        postAnchorHrefs: [
+          'https://www.facebook.com/PageB/posts/pfbidB',
+          'https://www.facebook.com/PageB/videos/222'
+        ]
+      }),
+      'https://www.facebook.com/PageB/videos/222'
+    )
+  })
+
+  it('FB feed: posts-only and story.php permalinks resolve; post page trusts itself', () => {
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        postAnchorHrefs: ['https://www.facebook.com/PageA/posts/pfbidA']
+      }),
+      'https://www.facebook.com/PageA/posts/pfbidA'
+    )
+    assert.equal(
+      resolveVideoPageUrl({
+        pageUrl: 'https://www.facebook.com/',
+        postAnchorHrefs: ['https://www.facebook.com/story.php?story_fbid=333&id=444']
+      }),
+      'https://www.facebook.com/story.php?story_fbid=333&id=444'
+    )
+    assert.equal(
+      resolveVideoPageUrl({ pageUrl: 'https://www.facebook.com/PageA/posts/pfbidA' }),
+      'https://www.facebook.com/PageA/posts/pfbidA'
+    )
+  })
+
   it('FB data-video-id builds a watch URL when no anchor exists', () => {
     assert.equal(
       resolveVideoPageUrl({ pageUrl: 'https://www.facebook.com/', dataVideoId: '555000111' }),
@@ -393,6 +473,7 @@ describe('extension content/background <-> lib resolution drift guard', () => {
       'hostFamily',
       'hostIs',
       'isSpaVideoHost',
+      'videoPageUrlRank',
       'isVideoPageUrl',
       'sameSiteFamily',
       'resolveVideoPageUrl'
@@ -403,6 +484,7 @@ describe('extension content/background <-> lib resolution drift guard', () => {
     return context as unknown as {
       isBareOriginUrl: (u: string) => boolean
       isVideoPageUrl: (u: string) => boolean
+      videoPageUrlRank: (u: string) => 0 | 1 | null
       resolveVideoPageUrl: (c: unknown) => string | null
     }
   }
@@ -430,6 +512,11 @@ describe('extension content/background <-> lib resolution drift guard', () => {
       'https://www.facebook.com/',
       'https://www.facebook.com/reel/1',
       'https://www.facebook.com/watch?v=2',
+      'https://www.facebook.com/Page/posts/pfbidX',
+      'https://www.facebook.com/Page/videos/222',
+      'https://www.facebook.com/story.php?story_fbid=3&id=4',
+      'https://www.facebook.com/groups/9/permalink/8/',
+      'https://www.facebook.com/share/p/zz/',
       'https://www.instagram.com/reel/Cx/',
       'https://www.youtube.com/shorts/abc',
       'https://www.tiktok.com/@u/video/123',
@@ -440,12 +527,25 @@ describe('extension content/background <-> lib resolution drift guard', () => {
     for (const u of urls) {
       assert.equal(c.isBareOriginUrl(u), isBareOriginUrl(u), u)
       assert.equal(c.isVideoPageUrl(u), isVideoPageUrl(u), u)
+      assert.equal(c.videoPageUrlRank(u), videoPageUrlRank(u), u)
     }
     const cases: unknown[] = [
       { pageUrl: 'https://www.facebook.com/', anchorHrefs: ['https://www.facebook.com/reel/9'] },
       { pageUrl: 'https://www.facebook.com/' },
       { pageUrl: 'https://example.com/story' },
-      { pageUrl: 'https://www.facebook.com/', dataVideoId: '123' }
+      { pageUrl: 'https://www.facebook.com/', dataVideoId: '123' },
+      {
+        pageUrl: 'https://www.facebook.com/',
+        postAnchorHrefs: ['https://www.facebook.com/PageA/posts/pfbidA'],
+        anchorHrefs: ['https://www.facebook.com/PageB/videos/222']
+      },
+      {
+        pageUrl: 'https://www.facebook.com/',
+        postAnchorHrefs: [
+          'https://www.facebook.com/PageB/posts/pfbidB',
+          'https://www.facebook.com/PageB/videos/222'
+        ]
+      }
     ]
     for (const input of cases) {
       assert.equal(
