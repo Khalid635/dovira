@@ -2,10 +2,27 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
-## [2.0.0] - Unreleased
+## [Unreleased]
+
+## [2.0.0] - 2026-12-06
+
+DOVIRA 2.0 is the big one: six upgrade rounds since 1.4.3, and now three
+platforms. Highlights: a rebuilt compact interface with real chunk-map
+progress (1.5); failures that explain themselves, with relink, conflict
+dialogs and mirror racing (1.6); browser-extension media sniffing and
+torrent file selection (1.7); data-cost budgets, a night window, AI batch
+rules in English and Bangla, publisher verification, perceptual duplicate
+detection, and RPC + CLI automation (1.8); a LAN hostel cache so a file a
+friend on the same Wi-Fi already has never touches your data balance
+(1.9); and an optional Study pack — course downloads, Bangla subtitles,
+transcript clip search, notes and Anki export — that stays completely
+invisible until you turn it on (2.0). 638 automated tests guard the
+release. The detailed notes for each round follow below.
+
 
 ### Added
 
+- Three platforms: DOVIRA now ships for Windows (installer), Linux (AppImage and .deb), and macOS (Apple Silicon and Intel, .dmg and .zip) from the same release. The macOS build is unsigned (no paid Apple Developer account), so the first launch needs right-click > Open; macOS updates are manual. Windows and Linux auto-update as before, with every update SHA-256-verified against the release checksums before installing.
 - Study pack: an optional student module (Settings > Study), off by default — while off, no Study UI exists anywhere and no study work runs. Turning it on adds a Study page for course downloads, clip search, notes and Anki export.
 - Course downloads: paste a course playlist and lectures land in week/module folders parsed from their titles (Week 03, Module 5, Chapter 2, Bangla digits included), with index-prefixed file names. The course view tracks downloaded/total per module and can resume missing lectures.
 - Subtitles for every lecture: sidecar .srt files (human-made first, auto-captions as fallback), with optional Bangla translation written beside the original as .bn.srt. Translation uses a local Ollama/LM Studio model or your own Gemini key; with neither set up, DOVIRA says so instead of faking a translation. Timestamps are preserved exactly.
@@ -17,7 +34,7 @@ All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
 - Database migration v11 adds the courses table and per-download course membership. Inert while Study mode is off.
 
-## [1.9.0] - Unreleased
+## [1.9.0] - 2026-12-06
 
 ### Added
 
@@ -32,7 +49,7 @@ All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
 - Database migration v10 adds LAN fetch fields per download, the paired-peers table, and QR share tokens (hashes only).
 
-## [1.8.0] - Unreleased
+## [1.8.0] - 2026-12-06
 
 ### Added
 
@@ -50,7 +67,7 @@ All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
 - Database migration v9 adds the per-day data-usage ledger and the v1.8 download fields (local route, publisher digest, frame hash, rename/category suggestions).
 
-## [1.7.0] - Unreleased
+## [1.7.0] - 2026-12-06
 
 ### Added
 
@@ -61,7 +78,7 @@ All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
 The sniffing and torrent-selection patterns were inspired by Ghost Downloader 3's behavior, reimplemented from scratch in DOVIRA's own code (clean-room; no Ghost code or assets used).
 
-## [1.6.0] - Unreleased
+## [1.6.0] - 2026-12-06
 
 ### Added
 
@@ -82,7 +99,7 @@ The sniffing and torrent-selection patterns were inspired by Ghost Downloader 3'
 
 The resilience patterns were inspired by Ghost Downloader 3's behavior, reimplemented from scratch in DOVIRA's own code (clean-room; no Ghost code or assets used).
 
-## [1.5.0] - Unreleased
+## [1.5.0] - 2026-12-06
 
 ### Added
 
