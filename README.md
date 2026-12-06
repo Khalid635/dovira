@@ -25,6 +25,7 @@ DOVIRA is a free, open-source AI download manager for Windows, macOS and Linux. 
 - [Quick start](#quick-start)
 - [Install](#install)
 - [Features](#features)
+- [Keyboard shortcuts](#keyboard-shortcuts)
 - [AI features](#ai-features)
 - [Browser extension](#browser-extension)
 - [Architecture](#architecture)
@@ -44,12 +45,12 @@ DOVIRA is a free, open-source AI download manager for Windows, macOS and Linux. 
 
 ## Screenshots
 
-| Home — Mint light theme | Add Download dialog | Home — dark theme |
-| --- | --- | --- |
+| Home — Mint light theme                                                  | Add Download dialog                                                          | Home — dark theme                                                 |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | ![Home — empty, Mint light theme](docs/screenshots/home-empty-light.png) | ![Add Download dialog — Mint light theme](docs/screenshots/dialog-light.png) | ![Home — empty, dark theme](docs/screenshots/home-empty-dark.png) |
 
-| Add dialog — real format list | Download in progress | Download completed | History |
-| --- | --- | --- | --- |
+| Add dialog — real format list                                                                 | Download in progress                                                             | Download completed                                                           | History                                                                  |
+| --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | ![Add Download dialog with a real format list](docs/screenshots/add-dialog-formats-light.png) | ![Home with a download in progress](docs/screenshots/home-downloading-light.png) | ![Home with a completed download](docs/screenshots/home-completed-light.png) | ![History with a completed download](docs/screenshots/history-light.png) |
 
 ![AI Assistant — English command, dark theme](docs/screenshots/ai-assistant-dark.jpg)
@@ -96,6 +97,15 @@ Get the installer for your OS from the [Releases page](https://github.com/Khalid
   - **Local AI model (optional, off by default)** — for the downloads the rules cannot categorize, an Ollama or LM Studio model running on your machine can be asked instead. No model is bundled; nothing leaves your machine
 
 Engines: aria2, yt-dlp, ffmpeg and Deno (all bundled).
+
+## Keyboard shortcuts
+
+| Shortcut                   | Action                                                                                                               |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `Ctrl+V` / `Cmd+V`         | Opens the Add dialog pre-filled with the clipboard link. Typing in an input, textarea, or select keeps normal paste. |
+| `Ctrl+N` / `Cmd+N`         | Opens an empty Add dialog.                                                                                           |
+| `Ctrl+Enter` / `Cmd+Enter` | Submits the Add dialog when ready (not while fetching info or showing the duplicate prompt).                         |
+| `Esc`                      | Closes the preview player or the Add dialog.                                                                         |
 
 ## AI features
 
