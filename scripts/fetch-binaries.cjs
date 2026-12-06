@@ -152,24 +152,43 @@ const BINARIES_BY_PLATFORM = {
     },
     {
       name: 'ffmpeg',
-      version: '9.1',
+      version: '9.0.2',
       kind: 'zip',
-      // evermeet publishes no checksum file (only GPG .sig files) - the
-      // version check + GPL detection below is the verification. Intel
-      // x86_64 only; Apple Silicon runs it through Rosetta 2.
-      url: 'https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip',
+      // Martin Riedl signed static builds, per-arch (arm64 runner gets the
+      // arm64 build; the old evermeet pin was x86_64-only and ran through
+      // Rosetta on Apple Silicon). The .sha256 sidecar is GNU format
+      // ("<hash> ffmpeg.zip") - verified against the live sidecar.
+      url:
+        process.arch === 'arm64'
+          ? 'https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip'
+          : 'https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip',
+      checksumUrl:
+        process.arch === 'arm64'
+          ? 'https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip.sha256'
+          : 'https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip.sha256',
+      checksumFile: 'ffmpeg.zip',
       file: 'ffmpeg',
       versionArgs: ['-version'],
-      versionCheck: /ffmpeg version n?9\.1/
+      versionCheck: /ffmpeg version n?9\.0\.2/
     },
     {
       name: 'deno',
       version: '2.9.8',
       kind: 'zip',
-      url: 'https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-apple-darwin.zip',
+      // Per-arch: the arm64 artifact needs the aarch64 build (the old pin
+      // was x86_64-only).
+      url:
+        process.arch === 'arm64'
+          ? 'https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip'
+          : 'https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-apple-darwin.zip',
       checksumUrl:
-        'https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-apple-darwin.zip.sha256sum',
-      checksumFile: 'deno-x86_64-apple-darwin.zip',
+        process.arch === 'arm64'
+          ? 'https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip.sha256sum'
+          : 'https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-apple-darwin.zip.sha256sum',
+      checksumFile:
+        process.arch === 'arm64'
+          ? 'deno-aarch64-apple-darwin.zip'
+          : 'deno-x86_64-apple-darwin.zip',
       file: 'deno',
       versionCheck: /deno 2\.9\.8/
     }
