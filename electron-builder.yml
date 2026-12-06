@@ -1,8 +1,19 @@
+# Build-time integrity gate: afterPack verifies the packed engine
+# binaries against src/main/binary-hashes.json and fails the build on
+# any mismatch - a shipped binary must never differ from the shipped
+# manifest (the app warns about "tampered" engines otherwise). Runs
+# locally and in every CI leg.
+afterPack: scripts/after-pack-verify.cjs
 appId: com.khalid635.dovira
 productName: dovira
 directories:
   buildResources: build
 files:
+  # Never ship build output or the landing site inside the app asar
+  # (a redirected output dir once packed 60 MB of landing/ into it).
+  - '!dist/**'
+  - '!dist-rebuild/**'
+  - '!landing/**'
   - '!**/.vscode/*'
   - '!src/*'
   - '!extension/**'

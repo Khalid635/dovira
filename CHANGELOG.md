@@ -21,6 +21,7 @@ release. The detailed notes for each round follow below.
 
 
 ### Fixed
+- Build integrity: dist builds now regenerate the engine hash manifest from the fetched binaries and fail if any packaged engine differs from it (a stale manifest once shipped with a newer yt-dlp and triggered the startup "Engine binary warning").
 
 - Extension one-click takeover now resolves the real media link on every site. On Facebook (and other SPA feeds: Instagram, YouTube Shorts, TikTok, X, Reddit, Vimeo, Dailymotion, Twitch) the floating Download button used to send the site's homepage URL when the address bar sat at the feed root, and the app rejected it with "Unsupported URL". The button now finds the clicked video's permalink in the page (nearest matching link, og:url/canonical, Facebook video id), falls back to the media stream the extension already sniffed for that tab, and only then gives up with an honest "No link found" on the button — a bare homepage URL is never sent. If a homepage link does reach the app, it now says so plainly ("This looks like the site's homepage, not a video link") in English and Bangla instead of the cryptic engine error.
 
