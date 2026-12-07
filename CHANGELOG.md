@@ -2,9 +2,7 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
-## [Unreleased]
-
-## [2.0.0] - 2026-12-06
+## [2.0.0] - Unreleased (in final verification)
 
 DOVIRA 2.0 is the big one: six upgrade rounds since 1.4.3, and now three
 platforms. Highlights: a rebuilt compact interface with real chunk-map

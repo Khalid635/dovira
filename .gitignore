@@ -11,3 +11,5 @@ resources/bin/
 coverage/
 e2e/test-results/
 playwright-report/
+landing/
+dist-rebuild/

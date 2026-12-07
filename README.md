@@ -39,7 +39,7 @@ DOVIRA is a free, open-source AI download manager for Windows, macOS and Linux. 
 
 ## Status
 
-**Current version: v1.4.3** (pre-release). Everything in the master plan through v1.4.3 is built and tested — see the [Releases page](https://github.com/Khalid635/dovira/releases) and [CHANGELOG.md](CHANGELOG.md). Highlights of v1.4.1: a separate progress window opens on every download start (filename, size, %, speed, ETA, Pause/Resume/Cancel), and the extension floating button now opens the Add dialog so you pick video quality or Audio (MP3) before downloading. In v1.4.2, clicking the floating button also brings the app window to the front, so the Add dialog with the quality/audio choice appears at once instead of staying behind the browser. In v1.4.3, the app starts with Windows automatically (always on, no toggle) and opens hidden to the tray, so the extension is ready without opening the app.
+**Latest release: v1.4.3** (pre-release). v2.0.0 is built and in final verification — it is not released yet, and `main` is ahead of the latest release. Everything in the master plan through v1.4.3 is built and tested — see the [Releases page](https://github.com/Khalid635/dovira/releases) and [CHANGELOG.md](CHANGELOG.md). Highlights of v1.4.1: a separate progress window opens on every download start (filename, size, %, speed, ETA, Pause/Resume/Cancel), and the extension floating button now opens the Add dialog so you pick video quality or Audio (MP3) before downloading. In v1.4.2, clicking the floating button also brings the app window to the front, so the Add dialog with the quality/audio choice appears at once instead of staying behind the browser. In v1.4.3, the app starts with Windows automatically (always on, no toggle) and opens hidden to the tray, so the extension is ready without opening the app.
 
 > All releases are pre-releases for now — a stable release is planned next (see [Roadmap](#roadmap)).
 
@@ -98,6 +98,15 @@ Get the installer for your OS from the [Releases page](https://github.com/Khalid
 
 Engines: aria2, yt-dlp, ffmpeg and Deno (all bundled).
 
+### Coming in v2.0.0 (in final verification — not yet released)
+
+- **Study pack (optional, off by default)** — course downloads into week/module folders, Bangla subtitles, transcript clip search, notes skeletons and Anki export; completely invisible until turned on
+- **LAN hostel cache** — a file a friend on the same Wi-Fi already has never touches your data balance
+- **Media sniffing + one-click takeover** — the extension resolves the clicked video's real permalink on Facebook, Instagram, YouTube, TikTok, X and more
+- **Torrent file selection, relink & conflict dialogs, mirror racing** — failures explain themselves in plain language
+- **Data-cost budgets, a night window, AI batch rules (English + Bangla), publisher verification, perceptual duplicate detection, RPC + CLI automation**
+- **Native macOS builds** — Apple Silicon and Intel .dmg/.zip from the same release (still unsigned: right-click > Open)
+
 ## Keyboard shortcuts
 
 | Shortcut                   | Action                                                                                                               |
@@ -129,7 +138,7 @@ The Smart features above are the AI side of every download: files get organized 
 
 ![DOVIRA architecture](docs/diagrams/architecture.svg)
 
-How the pieces fit together in v1.3.1: the browser extension talks to the app over a token-authenticated Local API on 127.0.0.1 (default port 17530); the Electron main process runs the download queue and asks its bundled engines to do the work — yt-dlp for fetching info and formats, aria2 for the actual download, and ffmpeg for merging and MP3 conversion (Deno is also bundled). Downloads are recorded in SQLite. The AI Assistant is rule-based and runs on-device — no data leaves the machine. `fetchInfo` takes around 10 seconds; that is normal extraction, not a hang.
+How the pieces fit together: the browser extension talks to the app over a token-authenticated Local API on 127.0.0.1 (default port 17530); the Electron main process runs the download queue and asks its bundled engines to do the work — yt-dlp for fetching info and formats, aria2 for the actual download, and ffmpeg for merging and MP3 conversion (Deno is also bundled). Downloads are recorded in SQLite. The AI Assistant is rule-based and runs on-device — no data leaves the machine. `fetchInfo` takes around 10 seconds; that is normal extraction, not a hang.
 
 The interactive version is [docs/diagrams/architecture.html](docs/diagrams/architecture.html).
 
@@ -178,12 +187,12 @@ Contributions are welcome — from typo fixes to features. Start with [CONTRIBUT
 
 Bug reports and feature requests: [open an issue](https://github.com/Khalid635/dovira/issues) — templates for bug reports and feature requests are ready, just fill them in. Never paste tokens, passwords or cookies in an issue. A maintainer reviews issues and pull requests within 48 hours.
 
-Please run `npm test` and `npm run build` before submitting. Tests live in `tests/` — 369 tests across 70 suites, all passing (`npm test`).
+Please run `npm test` and `npm run build` before submitting. Tests live in `tests/` — 675 tests, all passing (`npm test`).
 
 ## Roadmap
 
-- **Stable release** — the next release, once the current version is verified end-to-end (extension pairing + clean install).
-- **Official website + landing page** — real screenshots and the demo video in one place.
+- **v2.0.0 stable release** — next, once final device verification passes (YouTube download + Facebook one-click checks on the release installer).
+- **Official website + landing page** — live at [getdovira.vercel.app](https://getdovira.vercel.app) with real screenshots and the demo video.
 - **Firefox AMO listing** and a winget package.
 
 ## Build & run
