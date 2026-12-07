@@ -2,7 +2,7 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
-## [2.0.0] - Unreleased (in final verification)
+## [2.0.0] - 2026-12-07
 
 DOVIRA 2.0 is the big one: six upgrade rounds since 1.4.3, and now three
 platforms. Highlights: a rebuilt compact interface with real chunk-map
@@ -14,7 +14,7 @@ detection, and RPC + CLI automation (1.8); a LAN hostel cache so a file a
 friend on the same Wi-Fi already has never touches your data balance
 (1.9); and an optional Study pack — course downloads, Bangla subtitles,
 transcript clip search, notes and Anki export — that stays completely
-invisible until you turn it on (2.0). 687 automated tests guard the
+invisible until you turn it on (2.0). 689 automated tests guard the
 release. The detailed notes for each round follow below.
 
 
