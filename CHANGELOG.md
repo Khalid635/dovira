@@ -14,11 +14,12 @@ detection, and RPC + CLI automation (1.8); a LAN hostel cache so a file a
 friend on the same Wi-Fi already has never touches your data balance
 (1.9); and an optional Study pack — course downloads, Bangla subtitles,
 transcript clip search, notes and Anki export — that stays completely
-invisible until you turn it on (2.0). 675 automated tests guard the
+invisible until you turn it on (2.0). 687 automated tests guard the
 release. The detailed notes for each round follow below.
 
 
 ### Fixed
+- Security hardening from a pre-launch bug-bounty audit (no critical or high findings): the extension's floating Download button now ignores synthetic clicks dispatched by page JavaScript — only real user clicks can start a download request; app windows open only plain http(s) links externally and stay pinned to the app page; yt-dlp always runs with --ignore-config so a planted user config file cannot inject options such as --exec. A dependency audit found production dependencies clean; safe dev-tooling patches were applied (including the cross-spawn Windows command-injection fix).
 - Build integrity: dist builds now regenerate the engine hash manifest from the fetched binaries and fail if any packaged engine differs from it (a stale manifest once shipped with a newer yt-dlp and triggered the startup "Engine binary warning").
 
 - Engine warning self-heal: a genuine official yt-dlp that reached disk outside the app's own updater (a dev run, a manual replace, a build that packaged a pre-updated binary) used to trigger the startup "Engine binary warning" on every launch, forever — the auto-update's "already current" path never recorded its hash. DOVIRA now verifies such a binary against yt-dlp's official SHA2-256SUMS and, on a match, records its hash and starts clean. A tampered file still warns: it can never match the official sums.

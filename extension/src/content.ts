@@ -90,6 +90,13 @@ function isBareOriginUrl(url: string): boolean {
   }
 }
 
+// Duplicated from lib.ts (MV3 content scripts cannot import modules).
+// Page JS can dispatch synthetic clicks on our light-DOM button; those
+// carry isTrusted === false and must never start a download request.
+function isTrustedUserClick(event: MouseEvent): boolean {
+  return event.isTrusted === true
+}
+
 function hostFamily(hostname: string): string {
   return hostname.replace(/^(www|m|web|mobile|music)\./, '')
 }
@@ -408,7 +415,11 @@ function showDefault(): void {
   setButtonState('Download', false)
 }
 
-function onButtonClick(): void {
+function onButtonClick(event: MouseEvent): void {
+  // Only real user input counts: a synthetic click dispatched by page
+  // JavaScript (isTrusted === false) is ignored, so a malicious page
+  // cannot trigger a download request (or dialog spam) on its own.
+  if (!isTrustedUserClick(event)) return
   if (!currentVideo) return
   // Second click while unpaired opens the Options page to pair.
   if (needsPair) {

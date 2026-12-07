@@ -1,5 +1,6 @@
 import { app, shell, BrowserWindow, dialog, safeStorage, session } from 'electron'
 import { join, dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -35,6 +36,7 @@ import {
   getSetupGuideVideoPath
 } from './util/paths.ts'
 import { bringToFront } from './util/bringToFront.ts'
+import { isAllowedAppNavigation, isSafeExternalUrl } from './util/navigationGuard.ts'
 import { applyAutoStart, isAutoLaunched } from './util/autoStart.ts'
 import {
   getExpectedBinaryHashes,
@@ -197,6 +199,39 @@ function applyRuntimeSettings(s: Settings): void {
   if (lanManager) void lanManager.sync(s)
 }
 
+/**
+ * Pin a window to the app entry page and gate what may leave the app:
+ * window-open requests and navigations to plain http(s) go to the
+ * user's browser, everything else (file:, custom schemes, other local
+ * paths) is refused. Programmatic loadFile/loadURL calls do not emit
+ * will-navigate, so the initial load is unaffected.
+ */
+function guardWindowNavigation(win: BrowserWindow): void {
+  const entryUrl =
+    is.dev && process.env['ELECTRON_RENDERER_URL']
+      ? process.env['ELECTRON_RENDERER_URL']
+      : pathToFileURL(join(__dirname, '../renderer/index.html')).href
+
+  win.webContents.setWindowOpenHandler((details) => {
+    if (isSafeExternalUrl(details.url)) {
+      void shell.openExternal(details.url)
+    } else {
+      logMain('warn', `blocked window-open to non-web URL: ${details.url.slice(0, 120)}`)
+    }
+    return { action: 'deny' }
+  })
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isAllowedAppNavigation(url, entryUrl)) return
+    event.preventDefault()
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url)
+    } else {
+      logMain('warn', `blocked navigation to non-app URL: ${url.slice(0, 120)}`)
+    }
+  })
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1080,
@@ -316,10 +351,7 @@ function createWindow(): void {
     })()
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
-    return { action: 'deny' }
-  })
+  guardWindowNavigation(mainWindow)
 
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.
@@ -362,6 +394,8 @@ function createProgressWindow(id: string): BrowserWindow {
   win.webContents.on('preload-error', (_event, preloadPath, error) => {
     logMain('error', `preload-error (progress window ${id}): ${preloadPath}: ${error.message}`)
   })
+
+  guardWindowNavigation(win)
 
   // Same entry as the main window — the ?progress= query switches the
   // renderer to the single-download ProgressWindow component.

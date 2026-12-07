@@ -15,6 +15,7 @@ import {
   isDownloadableVideo,
   isSpaVideoHost,
   isSupportedUrl,
+  isTrustedUserClick,
   isVideoPageUrl,
   pickSniffedMediaUrl,
   pickVideoDownloadUrl,
@@ -460,6 +461,21 @@ describe('extension lib — takeover URL resolution (2026-12-06 FB origin bug)',
   })
 })
 
+describe('isTrustedUserClick (synthetic-click guard)', () => {
+  it('accepts a real user click', () => {
+    assert.equal(isTrustedUserClick({ isTrusted: true }), true)
+  })
+
+  it('rejects a synthetic click dispatched by page JavaScript', () => {
+    assert.equal(isTrustedUserClick({ isTrusted: false }), false)
+  })
+
+  it('rejects events without a trusted flag', () => {
+    assert.equal(isTrustedUserClick({}), false)
+    assert.equal(isTrustedUserClick({ isTrusted: undefined }), false)
+  })
+})
+
 describe('extension content/background <-> lib resolution drift guard', () => {
   function loadContentHelpers(): {
     isBareOriginUrl: (u: string) => boolean
@@ -469,6 +485,7 @@ describe('extension content/background <-> lib resolution drift guard', () => {
     const here = dirname(fileURLToPath(import.meta.url))
     const source = readFileSync(resolve(here, '../extension/src/content.ts'), 'utf8')
     const names = [
+      'isTrustedUserClick',
       'isBareOriginUrl',
       'hostFamily',
       'hostIs',
@@ -482,6 +499,7 @@ describe('extension content/background <-> lib resolution drift guard', () => {
     const context = vm.createContext({ URL })
     vm.runInContext(code, context)
     return context as unknown as {
+      isTrustedUserClick: (e: { isTrusted?: boolean }) => boolean
       isBareOriginUrl: (u: string) => boolean
       isVideoPageUrl: (u: string) => boolean
       videoPageUrlRank: (u: string) => 0 | 1 | null
@@ -508,6 +526,10 @@ describe('extension content/background <-> lib resolution drift guard', () => {
 
   it('content.ts resolution copies match lib.ts', () => {
     const c = loadContentHelpers()
+    // The synthetic-click guard copy must behave exactly like lib.ts.
+    for (const e of [{ isTrusted: true }, { isTrusted: false }, {}]) {
+      assert.equal(c.isTrustedUserClick(e), isTrustedUserClick(e), JSON.stringify(e))
+    }
     const urls = [
       'https://www.facebook.com/',
       'https://www.facebook.com/reel/1',

@@ -187,7 +187,7 @@ Contributions are welcome — from typo fixes to features. Start with [CONTRIBUT
 
 Bug reports and feature requests: [open an issue](https://github.com/Khalid635/dovira/issues) — templates for bug reports and feature requests are ready, just fill them in. Never paste tokens, passwords or cookies in an issue. A maintainer reviews issues and pull requests within 48 hours.
 
-Please run `npm test` and `npm run build` before submitting. Tests live in `tests/` — 675 tests, all passing (`npm test`).
+Please run `npm test` and `npm run build` before submitting. Tests live in `tests/` — 687 tests, all passing (`npm test`).
 
 ## Roadmap
 

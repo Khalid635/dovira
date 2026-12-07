@@ -31,6 +31,18 @@ export function isSupportedUrl(url: string): boolean {
   }
 }
 
+/**
+ * True only for a click the browser itself generated from real user
+ * input. Page JavaScript can dispatch synthetic clicks on the floating
+ * Download button (it lives in the light DOM), and those carry
+ * `isTrusted === false` — the button must ignore them, or any page the
+ * content script runs on could trigger a download request (with the
+ * user's cookies attached) without the user touching anything.
+ */
+export function isTrustedUserClick(event: { isTrusted?: boolean }): boolean {
+  return event.isTrusted === true
+}
+
 /** Host only — the query string (tokens, session ids) is never logged. */
 export function maskUrlForLog(url: string): string {
   try {

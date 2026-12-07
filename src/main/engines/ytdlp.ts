@@ -739,7 +739,7 @@ export class YtDlpManager {
     if (!this.impersonateTargetsCache) {
       this.impersonateTargetsCache = (async (): Promise<string[]> => {
         try {
-          const out = await this.runCapture(['--list-impersonate-targets'], 30_000)
+          const out = await this.runCapture(['--ignore-config', '--list-impersonate-targets'], 30_000)
           return parseImpersonateTargets(out.stdout)
         } catch {
           return []
@@ -751,6 +751,10 @@ export class YtDlpManager {
 
   private baseArgs(override?: NetOverride): string[] {
     const args: string[] = [
+      // Never load the user's yt-dlp config files: DOVIRA passes every
+      // option explicitly, and a planted config could otherwise inject
+      // options such as --exec into every run.
+      '--ignore-config',
       ...this.networkArgs(override),
       '--no-warnings',
       '--no-playlist',
@@ -956,7 +960,7 @@ export class YtDlpManager {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new YtDlpError('unsupported-url', 'not http(s)')
     }
-    const args = [...this.networkArgs(), '--no-warnings', '--flat-playlist', '-J']
+    const args = [...this.networkArgs(), '--ignore-config', '--no-warnings', '--flat-playlist', '-J']
     if (this.denoPath) args.push('--js-runtimes', `deno:${this.denoPath}`)
     args.push('--', url.trim())
     logMain('info', `ytdlp fetchPlaylist spawn: ${this.binaryPath} ${args.join(' ').slice(0, 600)}`)
