@@ -4,6 +4,8 @@ import type {
   AccentId,
   ExtensionApiStatus,
   ImpersonateStatus,
+  LanStatus,
+  StudyStatus,
   RpcStatus,
   SchedulerStatus,
   Settings
@@ -75,6 +77,8 @@ const SECTIONS = [
   { id: 'settings-smart', labelKey: 'settings.navSmart' },
   { id: 'settings-data-budget', labelKey: 'settings.navDataBudget' },
   { id: 'settings-automation', labelKey: 'settings.navAutomation' },
+  { id: 'settings-lan', labelKey: 'settings.navLan' },
+  { id: 'settings-study', labelKey: 'settings.navStudy' },
   { id: 'settings-engines', labelKey: 'settings.navEngines' },
   { id: 'settings-app-update', labelKey: 'settings.navAppUpdate' },
   { id: 'settings-about', labelKey: 'settings.navAbout' }
@@ -155,6 +159,79 @@ export default function SettingsPage(): React.JSX.Element {
   const regenerateRpc = async (): Promise<void> => {
     const status = await window.dovira.regenerateRpcToken()
     setRpcStatus(status)
+  }
+  // v1.9 (LAN hostel cache): sharing status, pairing, manual peers.
+  const [lanStatus, setLanStatus] = useState<LanStatus | null>(null)
+  const [lanManualInput, setLanManualInput] = useState('')
+  const [lanPairBusy, setLanPairBusy] = useState(false)
+  const [lanPairError, setLanPairError] = useState<string | null>(null)
+  const refreshLan = async (): Promise<void> => {
+    if (typeof window.dovira === 'undefined') return
+    try {
+      setLanStatus(await window.dovira.lanStatus())
+    } catch {
+      setLanStatus(null)
+    }
+  }
+  useEffect(() => {
+    if (typeof window.dovira === 'undefined') return
+    let cancelled = false
+    void window.dovira
+      .lanStatus()
+      .then((s) => {
+        if (!cancelled) setLanStatus(s)
+      })
+      .catch(() => {
+        if (!cancelled) setLanStatus(null)
+      })
+    const off = window.dovira.onLanStatus(() => void refreshLan())
+    const timer = setInterval(() => void refreshLan(), 5000)
+    return () => {
+      cancelled = true
+      off()
+      clearInterval(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings?.lanSharingEnabled])
+  // v2.0 (Study pack): translation-provider status line.
+  const [studyStatus, setStudyStatus] = useState<StudyStatus | null>(null)
+  useEffect(() => {
+    if (typeof window.dovira === 'undefined') return
+    let cancelled = false
+    void window.dovira
+      .studyStatus()
+      .then((s) => {
+        if (!cancelled) setStudyStatus(s)
+      })
+      .catch(() => {
+        if (!cancelled) setStudyStatus(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    settings?.studyModeEnabled,
+    settings?.studyTranslateProvider,
+    settings?.localModelEnabled,
+    settings?.localModelName
+  ])
+  const lanPair = async (host: string, port: number): Promise<void> => {
+    setLanPairBusy(true)
+    setLanPairError(null)
+    const res = await window.dovira.lanPairStart(`${host}:${port}`)
+    setLanPairBusy(false)
+    if (!res.ok) setLanPairError(res.error ?? 'unreachable')
+    void refreshLan()
+  }
+  const lanAddManual = async (): Promise<void> => {
+    const entry = lanManualInput.trim()
+    if (!entry || !settings) return
+    if (!settings.lanManualPeers.includes(entry)) {
+      set({ lanManualPeers: [...settings.lanManualPeers, entry] })
+    }
+    setLanManualInput('')
+    const m = /^(.+):(\d{1,5})$/.exec(entry)
+    if (m) await lanPair(m[1], Number(m[2]))
   }
   const copyRpcToken = async (): Promise<void> => {
     if (!rpcStatus?.token) return
@@ -1702,6 +1779,347 @@ export default function SettingsPage(): React.JSX.Element {
               />
             )}
           </div>
+        </section>
+
+        <section
+          id="settings-lan"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-lan'}
+        >
+          <div className="settings-head">
+            <h2 className="text-[14px] font-semibold">{t('settings.lan')}</h2>
+            {lanStatus?.sharing && (
+              <span className="badge badge-completed" data-testid="lan-sharing-badge">
+                {t('settings.lanSharingOn', { port: lanStatus.port ?? 0 })}
+              </span>
+            )}
+          </div>
+          <p className="settings-field text-[12px] text-[var(--muted)]">{t('settings.lanHint')}</p>
+
+          <div className="settings-field">
+            <label className="flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              <span>{t('settings.lanSharing')}</span>
+              <span className="switch">
+                <input
+                  type="checkbox"
+                  checked={settings.lanSharingEnabled}
+                  data-testid="settings-lan-sharing"
+                  onChange={(e) => set({ lanSharingEnabled: e.target.checked })}
+                />
+                <span className="switch-track" />
+              </span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.lanSharingHint')}</p>
+          </div>
+
+          {settings.lanSharingEnabled && (
+            <>
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.lanDisplayName')}
+                  </span>
+                  <input
+                    className="input w-full"
+                    value={settings.lanDisplayName}
+                    placeholder={lanStatus?.displayName ?? ''}
+                    maxLength={40}
+                    onChange={(e) => set({ lanDisplayName: e.target.value })}
+                  />
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.lanSharedCount', { count: lanStatus?.sharedCount ?? 0 })}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                  {t('settings.lanPrivacy')}
+                </span>
+                <div className="seg-tabs" role="group" aria-label={t('settings.lanPrivacy')}>
+                  <button
+                    type="button"
+                    className={`seg-tab ${settings.lanPrivacyMode === 'hash' ? 'seg-tab-active' : ''}`}
+                    onClick={() => set({ lanPrivacyMode: 'hash' })}
+                  >
+                    {t('settings.lanPrivacyHash')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-tab ${settings.lanPrivacyMode === 'browse' ? 'seg-tab-active' : ''}`}
+                    onClick={() => set({ lanPrivacyMode: 'browse' })}
+                  >
+                    {t('settings.lanPrivacyBrowse')}
+                  </button>
+                </div>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {settings.lanPrivacyMode === 'hash'
+                    ? t('settings.lanPrivacyHashHint')
+                    : t('settings.lanPrivacyBrowseHint')}
+                </p>
+              </div>
+
+              <div className="settings-field grid grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.lanSpeedCap')}
+                  </span>
+                  <input
+                    className="input w-full"
+                    type="number"
+                    min={0}
+                    value={settings.lanSpeedCapKBps}
+                    onChange={(e) => set({ lanSpeedCapKBps: Number(e.target.value) })}
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.lanAutoOff')}
+                  </span>
+                  <input
+                    className="input w-full"
+                    type="number"
+                    min={0}
+                    value={settings.lanAutoOffMinutes}
+                    onChange={(e) => set({ lanAutoOffMinutes: Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+
+              <div className="settings-field">
+                <span className="mb-1 block text-[13px] font-medium">{t('settings.lanPeers')}</span>
+                {(lanStatus?.peers ?? []).length === 0 && (
+                  <p className="text-[12px] text-[var(--muted)]">{t('settings.lanPeersEmpty')}</p>
+                )}
+                <div className="space-y-2" data-testid="lan-peer-list">
+                  {(lanStatus?.peers ?? []).map((p) => (
+                    <div
+                      key={p.instanceId || `${p.host}:${p.port}`}
+                      className="flex items-center gap-2 text-[13px]"
+                    >
+                      <span
+                        className={`badge ${p.paired ? 'badge-completed' : ''}`}
+                        aria-hidden="true"
+                      >
+                        {p.paired ? t('settings.lanPaired') : t('settings.lanNotPaired')}
+                      </span>
+                      <span className="font-medium">{p.displayName}</span>
+                      <span className="text-[12px] text-[var(--muted)]">
+                        {p.host}:{p.port} ·{' '}
+                        {p.online ? t('settings.lanOnline') : t('settings.lanOffline')}
+                        {p.manual ? ` · ${t('settings.lanManualTag')}` : ''}
+                      </span>
+                      <span className="flex-1" />
+                      {p.paired ? (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => {
+                            void window.dovira.lanRevoke(p.instanceId).then(() => refreshLan())
+                          }}
+                        >
+                          {t('settings.lanRevoke')}
+                        </button>
+                      ) : (
+                        <button
+                          className="btn btn-sm"
+                          disabled={lanPairBusy || !p.online}
+                          onClick={() => void lanPair(p.host, p.port)}
+                        >
+                          {t('settings.lanPair')}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {lanPairError && (
+                  <p className="mt-1 text-[12px] text-[var(--warning)]">
+                    {t('settings.lanPairFailed')}
+                  </p>
+                )}
+                <label className="mt-3 block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.lanManualAdd')}
+                  </span>
+                  <span className="flex gap-2">
+                    <input
+                      className="input flex-1"
+                      value={lanManualInput}
+                      placeholder="192.168.0.10:17542"
+                      onChange={(e) => setLanManualInput(e.target.value)}
+                    />
+                    <button
+                      className="btn btn-sm"
+                      disabled={!lanManualInput.trim() || lanPairBusy}
+                      onClick={() => void lanAddManual()}
+                    >
+                      {t('settings.lanPair')}
+                    </button>
+                  </span>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.lanManualHint')}
+                </p>
+              </div>
+            </>
+          )}
+        </section>
+
+        {/* v2.0: Study pack — optional student module. While the
+            toggle is off, this section shows only the toggle and
+            what it does; the Study page/sidebar entry do not exist. */}
+        <section
+          id="settings-study"
+          className="card scroll-mt-6"
+          hidden={activeSection !== 'settings-study'}
+        >
+          <div className="settings-head">
+            <h2 className="text-[14px] font-semibold">{t('settings.study')}</h2>
+          </div>
+          <div className="settings-field">
+            <label className="selection-check">
+              <input
+                type="checkbox"
+                checked={settings.studyModeEnabled}
+                onChange={(e) => set({ studyModeEnabled: e.target.checked })}
+                data-testid="settings-study-mode"
+              />
+              <span>{t('settings.studyMode')}</span>
+            </label>
+            <p className="mt-1 text-[12px] text-[var(--muted)]">{t('settings.studyModeHint')}</p>
+          </div>
+
+          {settings.studyModeEnabled && (
+            <>
+              <div className="settings-field">
+                <label className="selection-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.studyTranslateBn}
+                    onChange={(e) => set({ studyTranslateBn: e.target.checked })}
+                  />
+                  <span>{t('settings.studyTranslateBn')}</span>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studyTranslateBnHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studyProvider')}
+                  </span>
+                  <select
+                    className="input w-56"
+                    value={settings.studyTranslateProvider}
+                    onChange={(e) =>
+                      set({
+                        studyTranslateProvider: e.target.value as Settings['studyTranslateProvider']
+                      })
+                    }
+                  >
+                    <option value="auto">{t('settings.studyProviderAuto')}</option>
+                    <option value="ollama">{t('settings.studyProviderOllama')}</option>
+                    <option value="gemini">{t('settings.studyProviderGemini')}</option>
+                  </select>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]" data-testid="study-provider-status">
+                  {studyStatus
+                    ? studyStatus.translateReady
+                      ? t('settings.studyProviderReady', {
+                          provider:
+                            studyStatus.translateProvider === 'ollama'
+                              ? t('settings.studyProviderOllama')
+                              : t('settings.studyProviderGemini')
+                        })
+                      : studyStatus.translateBlocker
+                        ? t(studyStatus.translateBlocker)
+                        : ''
+                    : ''}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studySubtitleLang')}
+                  </span>
+                  <input
+                    className="input w-32"
+                    value={settings.studySubtitleLang}
+                    onChange={(e) => set({ studySubtitleLang: e.target.value })}
+                  />
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studySubtitleLangHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studyQuality')}
+                  </span>
+                  <select
+                    className="input w-56"
+                    value={settings.studyQuality}
+                    onChange={(e) => set({ studyQuality: e.target.value })}
+                  >
+                    <option value="">{t('settings.studyQualityDefault')}</option>
+                    {['2160', '1440', '1080', '720', '480', '360'].map((q) => (
+                      <option key={q} value={q}>
+                        {q}p
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="settings-field">
+                <label className="selection-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.studyNotesEnabled}
+                    onChange={(e) => set({ studyNotesEnabled: e.target.checked })}
+                  />
+                  <span>{t('settings.studyNotes')}</span>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studyNotesHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="selection-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.studyAnkiEnabled}
+                    onChange={(e) => set({ studyAnkiEnabled: e.target.checked })}
+                  />
+                  <span>{t('settings.studyAnki')}</span>
+                </label>
+                <p className="mt-1 text-[12px] text-[var(--muted)]">
+                  {t('settings.studyAnkiHint')}
+                </p>
+              </div>
+
+              <div className="settings-field">
+                <label className="block">
+                  <span className="mb-1 block text-[13px] text-[var(--muted)]">
+                    {t('settings.studyClipPadding')}
+                  </span>
+                  <input
+                    className="input w-32"
+                    type="number"
+                    min={0}
+                    max={120}
+                    value={settings.studyClipPaddingSec}
+                    onChange={(e) => set({ studyClipPaddingSec: Number(e.target.value) })}
+                  />
+                </label>
+              </div>
+            </>
+          )}
         </section>
 
         <section

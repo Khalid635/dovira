@@ -158,6 +158,42 @@ export interface DownloadInfo {
    * the gate opens. User-paused rows never carry this flag.
    */
   budgetPaused: boolean
+  // ---------------------------------------------------------------
+  // v1.9 (LAN hostel cache): fetch this download from a paired LAN
+  // peer instead of the internet. Persisted (DB migration v10) so a
+  // paused LAN fetch resumes from the peer after a restart.
+  // ---------------------------------------------------------------
+  /** Paired peer instance id serving this download (null = internet). */
+  lanPeerId: string | null
+  /** Peer display name at offer time (card/drawer label). */
+  lanPeerName: string | null
+  /** Expected SHA-256 for a single-file LAN fetch (verified on arrival). */
+  lanHash: string | null
+  /** Per-file LAN fetch plan for torrents (path + size + expected SHA). */
+  lanFiles: LanFetchFile[]
+  /** Torrent infohash (hex) once metadata is known — the LAN index key. */
+  torrentInfoHash: string | null
+  // ---------------------------------------------------------------
+  // v2.0 (Study pack): course membership for downloads added as
+  // part of a course. Persisted (DB migration v11). All null for
+  // ordinary downloads — and for every download while Study mode
+  // has never been used.
+  // ---------------------------------------------------------------
+  /** Course this download belongs to (null = not a course download). */
+  courseId: string | null
+  /** Module/week folder label inside the course (e.g. "Week 03"). */
+  courseModule: string | null
+  /** 1-based position inside the course playlist. */
+  courseIndex: number | null
+}
+
+/** v1.9: one file of a LAN fetch plan (torrent multi-file fetch). */
+export interface LanFetchFile {
+  /** Torrent-relative path (forward slashes, includes the root folder). */
+  path: string
+  size: number
+  /** Expected SHA-256 from the peer's index. */
+  sha256: string
 }
 
 /** v1.7: one file inside a torrent (aria2 1-based index). */
@@ -337,6 +373,244 @@ export interface Settings {
   webhookEnabled: boolean
   /** Webhook target URL (http/https). Empty = unset. */
   webhookUrl: string
+  // ---------------------------------------------------------------
+  // v1.9 (LAN hostel cache): share completed downloads with paired
+  // DOVIRA instances on the same LAN. Everything is OFF by default:
+  // with sharing off, DOVIRA never announces itself on the network
+  // and no LAN port is open.
+  // ---------------------------------------------------------------
+  /** Master switch for LAN sharing (discovery + server). Default OFF. */
+  lanSharingEnabled: boolean
+  /** This instance's stable random id (generated once, never a name/email). */
+  lanInstanceId: string
+  /** Name shown to LAN peers. Empty = "DOVIRA-PC-XXXX" from the id. */
+  lanDisplayName: string
+  /**
+   * Index privacy: 'hash' (default) = peers can only ask "do you
+   * have hash X?" — file names are never revealed. 'browse' =
+   * paired peers may list shared file names (explicit opt-in).
+   */
+  lanPrivacyMode: 'hash' | 'browse'
+  /** Auto-disable sharing after N minutes (0 = stay on until turned off). */
+  lanAutoOffMinutes: number
+  /** LAN server port (auto-increments on conflict). */
+  lanPort: number
+  /** Upload cap for LAN serving in KB/s. 0 = unlimited. */
+  lanSpeedCapKBps: number
+  /** Manual peers "host:port" (AP-isolation fallback when mDNS fails). */
+  lanManualPeers: string[]
+  // ---------------------------------------------------------------
+  // v2.0 (Study pack): an OPTIONAL module for students — course
+  // folders, Bangla subtitle translation, transcript clip search,
+  // notes skeletons, Anki export. Default OFF; while off, no Study
+  // UI exists anywhere and no study work runs. The toggle itself
+  // lives in Settings > Study.
+  // ---------------------------------------------------------------
+  /** Master switch for the Study pack. Default OFF. */
+  studyModeEnabled: boolean
+  /** Translate course subtitles to Bangla (needs a provider below). */
+  studyTranslateBn: boolean
+  /**
+   * Translation provider: 'auto' = local model (Ollama/LM Studio)
+   * when enabled, else Gemini with the user's own key. 'gemini' /
+   * 'ollama' force one path. No provider = translation explains
+   * itself in the UI; nothing is ever faked.
+   */
+  studyTranslateProvider: 'auto' | 'gemini' | 'ollama'
+  /** Preferred subtitle source language for course downloads. */
+  studySubtitleLang: string
+  /** Course video quality cap ('' = use defaultVideoQuality). */
+  studyQuality: string
+  /** Generate a notes skeleton (.notes.md) beside course videos. */
+  studyNotesEnabled: boolean
+  /** Allow Anki TSV export from notes/transcripts. */
+  studyAnkiEnabled: boolean
+  /** Seconds of padding added around a transcript clip match. */
+  studyClipPaddingSec: number
+}
+
+/** v2.0: one planned course entry (a playlist video + its folder). */
+export interface CoursePlanEntry {
+  /** 1-based position in the playlist. */
+  index: number
+  videoId: string
+  title: string
+  url: string
+  duration: number | null
+  thumbnail: string | null
+  /** Module/week label parsed from the title (null = ungrouped). */
+  moduleLabel: string | null
+  /** Folder name inside the course folder ('' = course root). */
+  folder: string
+  /** Planned file name (sanitized, index-prefixed). */
+  filename: string
+}
+
+/** v2.0: a playlist organized into a course (preview + persisted plan). */
+export interface CoursePlan {
+  url: string
+  title: string
+  uploader: string | null
+  /** Course folder name under the download dir. */
+  folder: string
+  entries: CoursePlanEntry[]
+  /** Module labels in first-seen order ('' = root group). */
+  modules: { label: string; folder: string; count: number }[]
+}
+
+/** v2.0: a saved course with live progress derived from downloads. */
+export interface CourseInfo {
+  id: string
+  url: string
+  title: string
+  uploader: string | null
+  folder: string
+  quality: string
+  subtitles: boolean
+  createdAt: number
+  total: number
+  completed: number
+  downloading: number
+  failed: number
+  /** Per-module progress (label '' = course root group). */
+  modules: { label: string; total: number; completed: number }[]
+  /** Planned entries not yet added as downloads (resume adds these). */
+  missing: number
+}
+
+/** v2.0: one transcript cue (subtitle line with timestamps). */
+export interface TranscriptCue {
+  start: number
+  end: number
+  text: string
+}
+
+/** v2.0: one transcript search hit with surrounding context. */
+export interface TranscriptMatch {
+  /** Index of the first matching cue. */
+  cueIndex: number
+  start: number
+  end: number
+  /** The matched text (joined cues). */
+  text: string
+  /** A little text before/after for orientation. */
+  contextBefore: string
+  contextAfter: string
+}
+
+/** v2.0: result of a transcript search (clip finder). */
+export interface TranscriptSearchResult {
+  ok: boolean
+  /** 'study-off' | 'no-transcript' | 'fetch-failed' | 'invalid-url' */
+  error?: string
+  title?: string
+  duration?: number | null
+  /** Language of the transcript that was used. */
+  lang?: string
+  /** True when the transcript came from auto-generated captions. */
+  auto?: boolean
+  cueCount?: number
+  matches: TranscriptMatch[]
+}
+
+/** v2.0: Study pack status for Settings + the Study page. */
+export interface StudyStatus {
+  enabled: boolean
+  /** A translation provider is usable right now. */
+  translateReady: boolean
+  /** Which provider would run ('ollama' | 'gemini' | null). */
+  translateProvider: 'ollama' | 'gemini' | null
+  /** Why translation is unavailable (i18n key), null when ready. */
+  translateBlocker: string | null
+  courseCount: number
+}
+
+/** v2.0: one chapter marker from a video's metadata. */
+export interface VideoChapter {
+  start: number
+  end: number | null
+  title: string
+}
+
+/** v1.9: one LAN peer as the UI sees it (discovered and/or paired). */
+export interface LanPeerInfo {
+  instanceId: string
+  displayName: string
+  host: string
+  port: number
+  /** True once pairing completed (shared secret stored). */
+  paired: boolean
+  /** Seen recently (discovery/manual reachability). */
+  online: boolean
+  /** Added by hand (IP:port) rather than discovered via mDNS. */
+  manual: boolean
+  pairedAt: number | null
+  lastSeenAt: number | null
+}
+
+/** v1.9: LAN sharing state for Settings + the status strip. */
+export interface LanStatus {
+  sharing: boolean
+  /** Listening port while sharing (null = server not running). */
+  port: number | null
+  instanceId: string
+  displayName: string
+  /** Completed files currently in the shared index. */
+  sharedCount: number
+  peers: LanPeerInfo[]
+  /** Epoch ms when the auto-off timer will disable sharing (null = none). */
+  autoOffEndsAt: number | null
+  /** A pairing handshake is waiting for this user's confirm/reject. */
+  pendingPair: LanPairRequest | null
+}
+
+/** v1.9: an incoming (or outgoing) pairing handshake awaiting a decision. */
+export interface LanPairRequest {
+  instanceId: string
+  displayName: string
+  host: string
+  port: number
+  /** 6-digit code both sides must see identically. */
+  sas: string
+  /** 'incoming' = the peer asked us; 'outgoing' = we asked, confirm the code. */
+  direction: 'incoming' | 'outgoing'
+}
+
+/** v1.9: a peer has the file a new download wants (Add-dialog chip). */
+export interface LanOffer {
+  peerId: string
+  peerName: string
+  /** Expected SHA-256 the fetch will verify against. */
+  sha256: string
+  size: number
+}
+
+/** v1.9: a peer can serve (some of) a torrent's selected files. */
+export interface LanTorrentOffer {
+  peerId: string
+  peerName: string
+  /** Files the peer confirmed, keyed by torrent-relative path. */
+  files: LanFetchFile[]
+  /** True when every selected file is covered. */
+  complete: boolean
+}
+
+/** v1.9: one shared file in a peer's browse list. */
+export interface LanBrowseEntry {
+  sha256: string
+  name: string
+  size: number
+  kind: DownloadKind
+}
+
+/** v1.9: an active QR share link for one completed download. */
+export interface LanShareInfo {
+  downloadId: string
+  url: string
+  /** PNG data URL of the QR code. */
+  qrDataUrl: string
+  expiresAt: number
+  downloadCount: number
 }
 
 /** v1.8: data-budget state for the status strip + Settings meter. */
@@ -533,6 +807,12 @@ export interface StatusEvent {
   torrentSelected?: number[]
   torrentPriorities?: Record<string, TorrentPriority>
   torrentSelectionExpanded?: boolean
+  /** v1.9: LAN source state (badge + drawer label ride along). */
+  lanPeerId?: string | null
+  lanPeerName?: string | null
+  lanHash?: string | null
+  lanFiles?: LanFetchFile[]
+  torrentInfoHash?: string | null
 }
 
 /** v1.6: the user's answer to a name conflict. */
@@ -613,6 +893,8 @@ export interface VideoInfo {
   extractor: string | null
   /** Phase 7: yt-dlp categories[0], e.g. "Music" — drives the organizer. */
   ytCategory: string | null
+  /** v2.0: chapter markers (Study notes headings). Empty when none. */
+  chapters: VideoChapter[]
   /** Multi-media picker: present when the URL resolves to several media items. */
   mediaItems?: MediaItem[]
 }
@@ -716,6 +998,10 @@ export interface AddOptions {
   applySmartName?: boolean
   /** v1.5: explicit organizer category (batch draft cards); wins over the rules. */
   category?: DownloadCategory | null
+  /** v2.0: course membership (Study pack course adds only). */
+  courseId?: string | null
+  courseModule?: string | null
+  courseIndex?: number | null
 }
 
 export interface EngineInfo {

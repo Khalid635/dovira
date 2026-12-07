@@ -66,6 +66,8 @@ export function errorKey(code: string | null): string {
       return 'error.invalid-url'
     case 'unsupported-url':
       return 'error.unsupported-url'
+    case 'bare-origin':
+      return 'error.bareOrigin'
     case 'unavailable':
       return 'error.unavailable'
     case 'login-required':

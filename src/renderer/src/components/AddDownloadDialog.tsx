@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
+import type { LanOffer } from '../../../main/types'
 import type {
   AddOptions,
   BatchRule,
   DownloadCategory,
   PlainFileInfo,
   RuleVerdict,
+  TranscriptMatch,
   VideoInfo
 } from '../../../main/types'
 import type { RuleItem } from '../../../main/smart/batchRules'
@@ -60,6 +62,8 @@ function errorKey(code: string | null): string {
       return 'error.not-found'
     case 'invalid-url':
       return 'error.invalid-url'
+    case 'bare-origin':
+      return 'error.bareOrigin'
     case 'no-space':
       return 'error.no-space'
     case 'engine-missing':
@@ -168,6 +172,32 @@ export default function AddDownloadDialog(): React.JSX.Element {
   const [embedThumbnail, setEmbedThumbnail] = useState(false)
   const [saveDir, setSaveDir] = useState('')
   const [busy, setBusy] = useState(false)
+  // v1.9: LAN hostel cache — a paired peer may already hold this file.
+  // The offer is keyed to its lookup target so a stale result never shows.
+  const [lanResult, setLanResult] = useState<{ key: string; offer: LanOffer } | null>(null)
+  const [useLan, setUseLan] = useState(true)
+  const lanKey = dialogPlainFile ? `${dialogPlainFile.filename}|${dialogUrl || url}` : ''
+  const lanOffer = lanResult && lanResult.key === lanKey ? lanResult.offer : null
+  useEffect(() => {
+    if (!dialogPlainFile || !settings?.lanSharingEnabled) return
+    let cancelled = false
+    const key = lanKey
+    void window.dovira
+      .lanLookup(dialogUrl || url)
+      .then((offer) => {
+        if (!cancelled && offer) {
+          setLanResult({ key, offer })
+          setUseLan(true)
+        }
+      })
+      .catch(() => {
+        // Lookup is advisory — the internet path always works.
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dialogPlainFile?.filename, settings?.lanSharingEnabled])
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [submitDetail, setSubmitDetail] = useState<string | null>(null)
   // Phase 4: Single | Batch mode, clip, metadata, subtitle mode, thumbnail-only.
@@ -175,6 +205,12 @@ export default function AddDownloadDialog(): React.JSX.Element {
   const [clipEnabled, setClipEnabled] = useState(false)
   const [clipStart, setClipStart] = useState('')
   const [clipEnd, setClipEnd] = useState('')
+  // v2.0: Study-pack transcript clip search (rendered only while
+  // Study mode is on — the dialog is otherwise unchanged).
+  const [studyQuery, setStudyQuery] = useState('')
+  const [studyMatches, setStudyMatches] = useState<TranscriptMatch[]>([])
+  const [studySearchBusy, setStudySearchBusy] = useState(false)
+  const [studySearchError, setStudySearchError] = useState<string | null>(null)
   const [embedMetadata, setEmbedMetadata] = useState(false)
   const [subMode, setSubMode] = useState<'embed' | 'file' | 'both'>('embed')
   const [autoSubs, setAutoSubs] = useState(false)
@@ -596,7 +632,16 @@ export default function AddDownloadDialog(): React.JSX.Element {
       }
       setBusy(true)
       const res = await window.dovira.addDownload(dialogUrl || url, saveDir ? saveDir : undefined, {
-        skipDuplicateCheck: bypassDup
+        skipDuplicateCheck: bypassDup,
+        // v1.9: LAN fetch plan when the user kept the LAN chip on.
+        ...(lanOffer && useLan
+          ? {
+              lanPeerId: lanOffer.peerId,
+              lanPeerName: lanOffer.peerName,
+              lanHash: lanOffer.sha256,
+              lanSize: lanOffer.size
+            }
+          : {})
       })
       setBusy(false)
       if (res.ok) {
@@ -698,6 +743,46 @@ export default function AddDownloadDialog(): React.JSX.Element {
       }
       setSubmitError(res.error ?? 'unknown')
       setSubmitDetail(res.errorDetail ?? null)
+    }
+  }
+
+  // v2.0: Study-pack transcript search for the clip finder above.
+  const runStudySearch = async (): Promise<void> => {
+    if (!dialogInfo || !studyQuery.trim() || studySearchBusy) return
+    setStudySearchBusy(true)
+    setStudySearchError(null)
+    setStudyMatches([])
+    try {
+      const res = await window.dovira.studySearchTranscript(dialogInfo.url, studyQuery.trim())
+      if (res.ok) setStudyMatches(res.matches)
+      else setStudySearchError(res.error ?? 'unknown')
+    } finally {
+      setStudySearchBusy(false)
+    }
+  }
+
+  // v2.0: add the fetched playlist as a Study course (module
+  // folders + subtitles + notes) instead of a flat batch.
+  const submitAsCourse = async (): Promise<void> => {
+    if (!dialogPlaylist || busy) return
+    const selected = dialogPlaylist.entries
+      .map((e, i) => (selectedIds.has(e.id) ? i + 1 : null))
+      .filter((n): n is number => n !== null)
+    if (selected.length === 0) return
+    setBusy(true)
+    try {
+      const res = await window.dovira.studyAddCourse(dialogPlaylist.url, selected, {
+        quality: `${height}`,
+        subtitles: true
+      })
+      if (res.ok) {
+        closeDialog()
+        showToast('toast.studyCourseAdded', { n: res.added ?? 0 })
+      } else {
+        setSubmitError(res.error ?? 'unknown')
+      }
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -1072,10 +1157,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
   }
 
   // v1.8: the AI-rule bar shared by the batch draft + playlist lists.
-  const ruleBar = (
-    onApply: () => Promise<void>,
-    checking = false
-  ): React.JSX.Element | null => {
+  const ruleBar = (onApply: () => Promise<void>, checking = false): React.JSX.Element | null => {
     if (!settings?.aiRulesEnabled) return null
     return (
       <div className="mt-3" data-testid="rule-bar">
@@ -1263,8 +1345,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
                       </div>
                       {l.ruleReasons && l.ruleReasons.length > 0 && (
                         <div className="mt-0.5 text-[11px] text-[var(--warning)]">
-                          {t('dialog.ruleExcluded')}:{' '}
-                          {l.ruleReasons.map((r) => t(r)).join(' · ')}
+                          {t('dialog.ruleExcluded')}: {l.ruleReasons.map((r) => t(r)).join(' · ')}
                         </div>
                       )}
                     </div>
@@ -1576,6 +1657,68 @@ export default function AddDownloadDialog(): React.JSX.Element {
                     {t('dialog.clipDuration', { duration: formatEta(clipDurationSec) })}
                   </div>
                 )}
+                {/* v2.0: find the clip by what was said (Study mode only). */}
+                {settings?.studyModeEnabled && dialogInfo && !thumbnailOnly && !recordLive && (
+                  <div
+                    className="mt-2 rounded border border-[var(--border)] p-2"
+                    data-testid="dialog-study-clip"
+                  >
+                    <div className="text-[12px] font-medium">{t('dialog.studyFindMoment')}</div>
+                    <div className="mt-1 flex gap-2">
+                      <input
+                        className="input flex-1 py-1"
+                        value={studyQuery}
+                        placeholder={t('dialog.studyQueryPlaceholder')}
+                        onChange={(e) => setStudyQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void runStudySearch()
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-small"
+                        disabled={studySearchBusy || !studyQuery.trim()}
+                        onClick={() => void runStudySearch()}
+                      >
+                        {studySearchBusy ? t('study.searching') : t('study.searchTranscript')}
+                      </button>
+                    </div>
+                    {studySearchError && (
+                      <div className="mt-1 text-[12px] text-[var(--danger)]">
+                        {studySearchError === 'no-transcript'
+                          ? t('study.noTranscript')
+                          : t('study.error.unknown')}
+                      </div>
+                    )}
+                    {studyMatches.length > 0 && (
+                      <div className="mt-1 max-h-[140px] space-y-1 overflow-y-auto">
+                        {studyMatches.map((m) => (
+                          <button
+                            key={m.cueIndex}
+                            type="button"
+                            className="flex w-full items-start gap-2 rounded px-1 py-1 text-left text-[12px] hover:bg-[var(--surface-2)]"
+                            onClick={() => {
+                              const pad = settings?.studyClipPaddingSec ?? 5
+                              const start = Math.max(0, Math.floor(m.start - pad))
+                              const end = Math.ceil(m.end + pad)
+                              setClipEnabled(true)
+                              setClipStart(String(start))
+                              setClipEnd(String(end))
+                            }}
+                          >
+                            <span className="shrink-0 tabular-nums text-[var(--muted)]">
+                              {formatEta(Math.floor(m.start))}
+                            </span>
+                            <span className="min-w-0 flex-1">{m.text}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <label className="mt-2 flex cursor-pointer items-center gap-2 text-[13px]">
                   <input
                     type="checkbox"
@@ -1775,8 +1918,7 @@ export default function AddDownloadDialog(): React.JSX.Element {
                       </span>
                       {verdict && !verdict.match && (
                         <span className="block text-[11px] text-[var(--warning)]">
-                          {t('dialog.ruleExcluded')}:{' '}
-                          {verdict.reasons.map((r) => t(r)).join(' · ')}
+                          {t('dialog.ruleExcluded')}: {verdict.reasons.map((r) => t(r)).join(' · ')}
                         </span>
                       )}
                     </span>
@@ -1872,6 +2014,31 @@ export default function AddDownloadDialog(): React.JSX.Element {
                 {t('dialog.change')}
               </button>
             </div>
+
+            {/* v2.0: Study-pack course add (Study mode only). */}
+            {settings?.studyModeEnabled && tab === 'video' && (
+              <div
+                className="mt-3 rounded-lg border border-[var(--accent)] bg-[var(--surface-2)] p-2.5"
+                data-testid="dialog-study-course"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium">{t('dialog.studyAsCourse')}</span>
+                    <span className="block text-[12px] text-[var(--muted)]">
+                      {t('dialog.studyAsCourseHint')}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-small shrink-0"
+                    disabled={busy || selectedIds.size === 0}
+                    onClick={() => void submitAsCourse()}
+                  >
+                    {t('dialog.studyAddCourse', { n: selectedIds.size })}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1901,6 +2068,24 @@ export default function AddDownloadDialog(): React.JSX.Element {
               {dialogPlainFile.size ? formatBytes(dialogPlainFile.size) : t('dialog.unknownSize')}
               {dialogPlainFile.contentType ? `  ·  ${dialogPlainFile.contentType}` : ''}
             </div>
+            {lanOffer && (
+              <label
+                className="mt-2 flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--accent)] bg-[var(--surface-2)] p-2.5"
+                data-testid="lan-offer-chip"
+              >
+                <input
+                  type="checkbox"
+                  checked={useLan}
+                  onChange={(e) => setUseLan(e.target.checked)}
+                />
+                <span>
+                  <span className="font-medium">{t('lan.available')}</span>
+                  <span className="block text-[12px] text-[var(--muted)]">
+                    {t('lan.availableHint', { name: lanOffer.peerName })}
+                  </span>
+                </span>
+              </label>
+            )}
             <div className="flex items-center gap-2 pt-1">
               <span className="inline-flex shrink-0 items-center gap-1.5 text-[var(--muted)]">
                 <IconFolder size={14} />

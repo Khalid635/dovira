@@ -20,6 +20,16 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  # Manual builds (e.g. verify the macOS artifacts without cutting a
+  # release). Dispatch runs ONLY the build job for the chosen platform;
+  # the publish job stays tag-only, so a dispatch never creates a release.
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Platform to build'
+        type: choice
+        options: [mac, win, linux, all]
+        default: mac
 
 permissions:
   contents: read
@@ -46,59 +56,104 @@ jobs:
       - run: npm run build
 
   build:
-    name: build ${{ matrix.platform }}
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    name: build ${{ matrix.artifact }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             platform: win
+            arch: x64
+            artifact: dovira-win
             builder: --win
           - os: macos-latest
             platform: mac
-            builder: --mac
+            arch: arm64
+            artifact: dovira-mac-arm64
+            builder: --mac --arm64
+          - os: macos-15-intel
+            platform: mac
+            arch: x64
+            artifact: dovira-mac-x64
+            builder: --mac --x64
           - os: ubuntu-latest
             platform: linux
+            arch: x64
+            artifact: dovira-linux
             builder: --linux
     runs-on: ${{ matrix.os }}
     steps:
+      # Job-level `if` cannot see the matrix context, so platform
+      # filtering for manual dispatches happens here: non-selected legs
+      # set SKIP=1 and every later step is gated on it, finishing green
+      # without building. Tag pushes never set SKIP.
+      - name: Platform gate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.platform }}" != "all" ] && [ "${{ inputs.platform }}" != "${{ matrix.platform }}" ]; then
+            echo "SKIP=1" >> "$GITHUB_ENV"
+            echo "Skipping ${{ matrix.artifact }} leg (dispatch platform: ${{ inputs.platform }})"
+          fi
       - uses: actions/checkout@v4
+        if: ${{ env.SKIP != '1' }}
       - uses: actions/setup-node@v4
+        if: ${{ env.SKIP != '1' }}
         with:
           node-version: '24'
           cache: npm
       - run: npm ci
+        if: ${{ env.SKIP != '1' }}
       - name: Fetch engine binaries
+        if: ${{ env.SKIP != '1' }}
         run: npm run fetch-binaries -- --platform ${{ matrix.platform }}
       - name: Build aria2 from source (macOS/Linux only)
         id: aria2
-        if: ${{ matrix.platform != 'win' }}
+        if: ${{ env.SKIP != '1' && matrix.platform != 'win' }}
         continue-on-error: true
         run: bash scripts/build-aria2.sh ${{ matrix.platform }}
       - name: Record aria2 status
+        if: ${{ env.SKIP != '1' }}
         shell: bash
-        run: mkdir -p dist && echo "aria2=${{ steps.aria2.outcome }}" > "dist/aria2-status-${{ matrix.platform }}.txt"
+        run: mkdir -p dist && echo "aria2=${{ steps.aria2.outcome }}" > "dist/aria2-status-${{ matrix.artifact }}.txt"
+      - name: Regenerate binary hashes for the bundled engines
+        if: ${{ env.SKIP != '1' }}
+        run: npm run generate-hashes -- --platform ${{ matrix.platform }}
       - run: npm run build
+        if: ${{ env.SKIP != '1' }}
       - name: Build installer
+        if: ${{ env.SKIP != '1' }}
+        env:
+          # No Apple Developer identity exists; ad-hoc signing is set in
+          # electron-builder.yml (identity: '-'). Stop electron-builder
+          # from discovering any keychain identity on the runner.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npx electron-builder ${{ matrix.builder }} --publish never
       - name: Check macOS code signature (ad-hoc expected, unsigned is a fail)
-        if: ${{ matrix.platform == 'mac' }}
+        if: ${{ env.SKIP != '1' && matrix.platform == 'mac' }}
         shell: bash
-        run: codesign -dv "dist/mac/dovira.app" 2>&1 | head -5 || echo "NOT SIGNED"
+        run: |
+          set -euo pipefail
+          APP="dist/mac/dovira.app"
+          [ "${{ matrix.arch }}" = "arm64" ] && APP="dist/mac-arm64/dovira.app"
+          codesign -dv "$APP" 2>&1 | tee codesign.txt
+          grep -q "Signature=adhoc" codesign.txt || { echo "FAIL: $APP is not ad-hoc signed" >&2; exit 1; }
+          ls -la "$APP/Contents/Resources/app.asar.unpacked/resources/bin/mac" || true
       - name: Upload artifacts
+        if: ${{ env.SKIP != '1' }}
         uses: actions/upload-artifact@v4
         with:
-          name: dovira-${{ matrix.platform }}
+          name: ${{ matrix.artifact }}
           path: |
             dist/*.exe
             dist/*.dmg
+            dist/*.zip
             dist/*.AppImage
             dist/*.deb
             dist/latest.yml
             dist/latest-mac.yml
             dist/latest-linux.yml
-            dist/aria2-status-${{ matrix.platform }}.txt
+            dist/aria2-status-${{ matrix.artifact }}.txt
           if-no-files-found: error
 
   publish:
@@ -120,15 +175,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ls dist/dovira-win dist/dovira-mac dist/dovira-linux
+          ls dist/dovira-win dist/dovira-mac-arm64 dist/dovira-mac-x64 dist/dovira-linux
           : > checksums.txt
           (cd dist/dovira-win && sha256sum *.exe >> ../../checksums.txt)
-          (cd dist/dovira-mac && sha256sum *.dmg >> ../../checksums.txt)
+          (cd dist/dovira-mac-arm64 && sha256sum *.dmg *.zip >> ../../checksums.txt)
+          (cd dist/dovira-mac-x64 && sha256sum *.dmg *.zip >> ../../checksums.txt)
           (cd dist/dovira-linux && sha256sum *.AppImage *.deb >> ../../checksums.txt)
           cat checksums.txt
           ARIA2_WIN="bundled"
-          ARIA2_MAC="$(grep -o 'aria2=[a-z]*' dist/dovira-mac/aria2-status-mac.txt | cut -d= -f2)"
-          ARIA2_LINUX="$(grep -o 'aria2=[a-z]*' dist/dovira-linux/aria2-status-linux.txt | cut -d= -f2)"
+          ARIA2_MAC_ARM64="$(grep -o 'aria2=[a-z]*' dist/dovira-mac-arm64/aria2-status-dovira-mac-arm64.txt | cut -d= -f2)"
+          ARIA2_MAC_X64="$(grep -o 'aria2=[a-z]*' dist/dovira-mac-x64/aria2-status-dovira-mac-x64.txt | cut -d= -f2)"
+          ARIA2_LINUX="$(grep -o 'aria2=[a-z]*' dist/dovira-linux/aria2-status-dovira-linux.txt | cut -d= -f2)"
                     TAG="${{ github.ref_name }}"
           VER="${TAG#v}"
           # Previous release tag (latest release other than this one): the
@@ -150,7 +207,7 @@ jobs:
             ' CHANGELOG.md
             echo
             echo "- Windows: NSIS installer (aria2 bundled)."
-            echo "- macOS: unsigned .dmg (aria2 $ARIA2_MAC — if \"failure\", plain files download through yt-dlp and torrents need aria2; see README). Gatekeeper: right-click the app and choose Open on first launch."
+            echo "- macOS: unsigned .dmg + .zip for Apple Silicon (aria2 $ARIA2_MAC_ARM64) and Intel (aria2 $ARIA2_MAC_X64) — if \"failure\", plain files download through yt-dlp and torrents need aria2; see README. Gatekeeper: right-click the app and choose Open on first launch. macOS updates are manual (unsigned apps cannot auto-update)."
             echo "- Linux: AppImage + .deb (aria2 $ARIA2_LINUX — same fallback note as macOS)."
             echo "- Auto-update: the app checks GitHub Releases and verifies every downloaded update's SHA-256 against checksums.txt before installing."
             echo "- SHA-256 checksums for every installer are in checksums.txt below."
@@ -167,8 +224,10 @@ jobs:
           gh release upload "$TAG" \
             dist/dovira-win/*.exe \
             dist/dovira-win/latest.yml \
-            dist/dovira-mac/*.dmg \
-            dist/dovira-mac/latest-mac.yml \
+            dist/dovira-mac-arm64/*.dmg \
+            dist/dovira-mac-arm64/*.zip \
+            dist/dovira-mac-x64/*.dmg \
+            dist/dovira-mac-x64/*.zip \
             dist/dovira-linux/*.AppImage \
             dist/dovira-linux/*.deb \
             dist/dovira-linux/latest-linux.yml \

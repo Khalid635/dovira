@@ -158,6 +158,19 @@ describe('ytdlp pure helpers', () => {
     assert.equal(mapYtDlpError('some weird failure'), 'unknown')
   })
 
+  it('fetchInfo rejects a bare origin with the bare-origin code (no spawn)', async () => {
+    const { YtDlpManager } = await import('../src/main/engines/ytdlp.ts')
+    const engine = new YtDlpManager('yt-dlp-does-not-exist.exe', '.', null)
+    await assert.rejects(
+      engine.fetchInfo('https://www.facebook.com/'),
+      (err: unknown) => (err as { code?: string }).code === 'bare-origin'
+    )
+    await assert.rejects(
+      engine.fetchInfo('https://www.youtube.com'),
+      (err: unknown) => (err as { code?: string }).code === 'bare-origin'
+    )
+  })
+
   it('mapYtDlpError v1.6: 404 is not login-required; webpage failures are network', async () => {
     const { mapYtDlpError } = await import('../src/main/engines/ytdlp.ts')
     // The carried bug: "webpage"/"message" contain "age" and the old
@@ -305,11 +318,12 @@ describe('ytdlp buildArgs (pure, no spawn)', () => {
   it('video: format + merge container + progress template + output', async () => {
     const m = await makeManager()
     const args = m.buildArgs(baseOpts())
-    // baseArgs: [network..., --no-warnings, --no-playlist, --ffmpeg-location, dir, --js-runtimes, deno:...]
-    assert.equal(args[0], '--no-warnings')
-    assert.equal(args[1], '--no-playlist')
-    assert.equal(args[2], '--ffmpeg-location')
-    assert.equal(args[3], 'C:\\bin')
+    // baseArgs: [--ignore-config, network..., --no-warnings, --no-playlist, --ffmpeg-location, dir, --js-runtimes, deno:...]
+    assert.equal(args[0], '--ignore-config')
+    assert.equal(args[1], '--no-warnings')
+    assert.equal(args[2], '--no-playlist')
+    assert.equal(args[3], '--ffmpeg-location')
+    assert.equal(args[4], 'C:\\bin')
     assert.ok(args.includes('--newline'))
     assert.ok(args.includes('--progress-template'))
     assert.ok(args.includes('-f'))
@@ -326,6 +340,8 @@ describe('ytdlp buildArgs (pure, no spawn)', () => {
     const m = await makeManager()
     const videoArgs = m.buildArgs(baseOpts())
     assert.ok(videoArgs.includes('--no-playlist'))
+    // A planted user yt-dlp config must never inject options (e.g. --exec).
+    assert.ok(videoArgs.includes('--ignore-config'))
     const audioArgs = m.buildArgs(baseOpts({ kind: 'audio' }))
     assert.ok(audioArgs.includes('-x'))
     assert.ok(audioArgs.includes('--audio-format'))

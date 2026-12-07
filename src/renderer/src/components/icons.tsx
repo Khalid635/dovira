@@ -215,6 +215,16 @@ export function IconDisk(props: IconProps): React.JSX.Element {
   )
 }
 
+/** v2.0: Study pack (open book). */
+export function IconBook(props: IconProps): React.JSX.Element {
+  return (
+    <Svg {...props}>
+      <path d="M8 3.5C6.8 2.5 4.8 2 2.5 2v11c2.3 0 4.3.5 5.5 1.5 1.2-1 3.2-1.5 5.5-1.5V2C11.2 2 9.2 2.5 8 3.5z" />
+      <path d="M8 3.5v11" />
+    </Svg>
+  )
+}
+
 export function IconActivity(props: IconProps): React.JSX.Element {
   return (
     <Svg {...props}>

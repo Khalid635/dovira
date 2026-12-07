@@ -9,8 +9,10 @@ import AssistantPage from './components/AssistantPage'
 import StatusBar from './components/StatusBar'
 import SettingsPage from './components/SettingsPage'
 import SubscriptionsPage from './components/SubscriptionsPage'
+import StudyPage from './components/StudyPage'
 import AddDownloadDialog from './components/AddDownloadDialog'
 import NameConflictDialog from './components/NameConflictDialog'
+import LanPairDialog from './components/LanPairDialog'
 import TorrentSelectionDialog from './components/TorrentSelectionDialog'
 import SiteGrabberDialog from './components/SiteGrabberDialog'
 import SetupWizard from './components/SetupWizard'
@@ -272,6 +274,10 @@ function App(): React.JSX.Element {
           <div className="flex-1 overflow-y-auto px-4 py-4">
             <SubscriptionsPage />
           </div>
+        ) : view === 'study' && settings?.studyModeEnabled ? (
+          <div className="flex-1 overflow-y-auto px-4 py-4">
+            <StudyPage />
+          </div>
         ) : (
           <>
             <header className="border-b border-[var(--border)] bg-[var(--surface)] px-4 py-3">
@@ -523,6 +529,7 @@ function App(): React.JSX.Element {
       <DetailDrawer />
       <AddDownloadDialog />
       <NameConflictDialog />
+      <LanPairDialog />
       <TorrentSelectionDialog />
       <SiteGrabberDialog />
 

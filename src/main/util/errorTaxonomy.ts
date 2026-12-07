@@ -22,6 +22,22 @@
  */
 import { mapEngineError } from './errors.ts'
 
+/**
+ * A bare origin — scheme + host with no path or query
+ * ("https://www.facebook.com/"). It is a site's homepage, never a
+ * video link; engines reject it with a cryptic "Unsupported URL", so
+ * callers classify it up front with the clearer 'bare-origin' code.
+ */
+export function isBareOriginUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return (u.pathname === '' || u.pathname === '/') && u.search === ''
+  } catch {
+    return false
+  }
+}
+
 export type ErrorCategory =
   | 'network-unreachable'
   | 'timeout'
@@ -141,6 +157,12 @@ const BY_CODE: Record<string, Taxon> = {
   'invalid-url': {
     category: 'unsupported',
     code: 'invalid-url',
+    permanent: true,
+    action: 'check-link'
+  },
+  'bare-origin': {
+    category: 'unsupported',
+    code: 'bare-origin',
     permanent: true,
     action: 'check-link'
   },

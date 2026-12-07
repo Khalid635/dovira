@@ -1,8 +1,19 @@
+# Build-time integrity gate: afterPack verifies the packed engine
+# binaries against src/main/binary-hashes.json and fails the build on
+# any mismatch - a shipped binary must never differ from the shipped
+# manifest (the app warns about "tampered" engines otherwise). Runs
+# locally and in every CI leg.
+afterPack: scripts/after-pack-verify.cjs
 appId: com.khalid635.dovira
 productName: dovira
 directories:
   buildResources: build
 files:
+  # Never ship build output or the landing site inside the app asar
+  # (a redirected output dir once packed 60 MB of landing/ into it).
+  - '!dist/**'
+  - '!dist-rebuild/**'
+  - '!landing/**'
   - '!**/.vscode/*'
   - '!src/*'
   - '!extension/**'
@@ -43,11 +54,22 @@ nsis:
 # (camera/mic/Documents/Downloads) is dropped — the app uses none of
 # those APIs, so claiming them would be a lie to the user.
 mac:
-  target: dmg
+  target:
+    - dmg
+    - zip
+  category: public.app-category.utilities
+  # Ad-hoc signing: required for the app to launch on Apple Silicon
+  # (identity: null leaves Electron's linker signature invalidated by
+  # packaging, which macOS reports as "damaged"). Still NOT notarized -
+  # first launch needs right-click > Open (README explains).
+  identity: '-'
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
   notarize: false
 dmg:
-  artifactName: ${name}-${version}.${ext}
+  artifactName: ${name}-${version}-${arch}.${ext}
 linux:
   target:
     - AppImage

@@ -2,7 +2,62 @@
 
 All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
-## [1.8.0] - Unreleased
+## [2.0.0] - Unreleased (in final verification)
+
+DOVIRA 2.0 is the big one: six upgrade rounds since 1.4.3, and now three
+platforms. Highlights: a rebuilt compact interface with real chunk-map
+progress (1.5); failures that explain themselves, with relink, conflict
+dialogs and mirror racing (1.6); browser-extension media sniffing and
+torrent file selection (1.7); data-cost budgets, a night window, AI batch
+rules in English and Bangla, publisher verification, perceptual duplicate
+detection, and RPC + CLI automation (1.8); a LAN hostel cache so a file a
+friend on the same Wi-Fi already has never touches your data balance
+(1.9); and an optional Study pack — course downloads, Bangla subtitles,
+transcript clip search, notes and Anki export — that stays completely
+invisible until you turn it on (2.0). 687 automated tests guard the
+release. The detailed notes for each round follow below.
+
+
+### Fixed
+- Security hardening from a pre-launch bug-bounty audit (no critical or high findings): the extension's floating Download button now ignores synthetic clicks dispatched by page JavaScript — only real user clicks can start a download request; app windows open only plain http(s) links externally and stay pinned to the app page; yt-dlp always runs with --ignore-config so a planted user config file cannot inject options such as --exec. A dependency audit found production dependencies clean; safe dev-tooling patches were applied (including the cross-spawn Windows command-injection fix).
+- Build integrity: dist builds now regenerate the engine hash manifest from the fetched binaries and fail if any packaged engine differs from it (a stale manifest once shipped with a newer yt-dlp and triggered the startup "Engine binary warning").
+
+- Engine warning self-heal: a genuine official yt-dlp that reached disk outside the app's own updater (a dev run, a manual replace, a build that packaged a pre-updated binary) used to trigger the startup "Engine binary warning" on every launch, forever — the auto-update's "already current" path never recorded its hash. DOVIRA now verifies such a binary against yt-dlp's official SHA2-256SUMS and, on a match, records its hash and starts clean. A tampered file still warns: it can never match the official sums.
+
+- Extension one-click takeover now resolves the real media link on every site. On Facebook (and other SPA feeds: Instagram, YouTube Shorts, TikTok, X, Reddit, Vimeo, Dailymotion, Twitch) the floating Download button used to send the site's homepage URL when the address bar sat at the feed root, and the app rejected it with "Unsupported URL". The button now finds the clicked video's permalink in the page (nearest matching link, og:url/canonical, Facebook video id), falls back to the media stream the extension already sniffed for that tab, and only then gives up with an honest "No link found" on the button — a bare homepage URL is never sent. If a homepage link does reach the app, it now says so plainly ("This looks like the site's homepage, not a video link") in English and Bangla instead of the cryptic engine error.
+
+- Facebook news-feed video posts download with one click too. Feed posts permalink to /posts/<id> (the timestamp link), group permalinks, or story.php — never to /videos/<id> unless the post is a video upload — so the extension now recognizes those post-level links and resolves them inside the clicked post's own card: a neighboring post's video link can never be borrowed, and when the clicked post carries both a post link and a direct video link, the direct one wins.
+
+### Added
+
+- Three platforms: DOVIRA now ships for Windows (installer), Linux (AppImage and .deb), and macOS (Apple Silicon and Intel, .dmg and .zip) from the same release. The macOS build is unsigned (no paid Apple Developer account), so the first launch needs right-click > Open; macOS updates are manual. Windows and Linux auto-update as before, with every update SHA-256-verified against the release checksums before installing.
+- Study pack: an optional student module (Settings > Study), off by default — while off, no Study UI exists anywhere and no study work runs. Turning it on adds a Study page for course downloads, clip search, notes and Anki export.
+- Course downloads: paste a course playlist and lectures land in week/module folders parsed from their titles (Week 03, Module 5, Chapter 2, Bangla digits included), with index-prefixed file names. The course view tracks downloaded/total per module and can resume missing lectures.
+- Subtitles for every lecture: sidecar .srt files (human-made first, auto-captions as fallback), with optional Bangla translation written beside the original as .bn.srt. Translation uses a local Ollama/LM Studio model or your own Gemini key; with neither set up, DOVIRA says so instead of faking a translation. Timestamps are preserved exactly.
+- Transcript clip finder: type what was said and DOVIRA finds the moment in the subtitles, then downloads just that part (with a few seconds of padding). Available on the Study page and inside the Add dialog.
+- Notes skeleton: each course video gets a .notes.md with chapter or transcript-section headings, timestamp links back to the video, and space for your own notes.
+- Anki export: flashcards (TSV) from a course or a single lecture. Cards quote the lecture transcript with a timestamp link — extractive, nothing invented.
+
+### Changed
+
+- Database migration v11 adds the courses table and per-download course membership. Inert while Study mode is off.
+
+## [1.9.0] - 2026-12-06
+
+### Added
+
+- LAN hostel cache: share completed downloads with other DOVIRA PCs on the same Wi-Fi/LAN (Settings > LAN sharing). Sharing is off by default — while off, DOVIRA announces nothing and opens no LAN port. Discovery is mDNS with a manual IP:port fallback for AP-isolated routers.
+- Two-sided pairing: both PCs show the same 6-digit code (X25519 ECDH + SAS) and both must accept before anything is shared. Paired requests are HMAC-signed; secrets are stored encrypted; revoking a peer cuts access immediately.
+- Privacy modes: hash-only (default — peers can only ask "do you have this exact file?" by hash; names stay private) or browse (opt-in — paired peers can list shared file names).
+- LAN fetch: when a paired PC already has the file a new download wants (GitHub digest, torrent infohash, or a pasted SHA), the Add dialog offers it with a chip. Transfers resume with Range requests, are SHA-256-verified, count as Local (no data cost), and fall back to the internet automatically if the peer disappears or the hash mismatches.
+- QR share links: from a completed download's drawer, create a time-limited LAN link + QR code anyone on the LAN can open in a browser. Links expire, can be stopped, and downloads through them are counted.
+- A status-bar indicator shows while LAN sharing is on, with an optional auto-off timer so it is never forgotten.
+
+### Changed
+
+- Database migration v10 adds LAN fetch fields per download, the paired-peers table, and QR share tokens (hashes only).
+
+## [1.8.0] - 2026-12-06
 
 ### Added
 
@@ -20,7 +75,7 @@ All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
 - Database migration v9 adds the per-day data-usage ledger and the v1.8 download fields (local route, publisher digest, frame hash, rename/category suggestions).
 
-## [1.7.0] - Unreleased
+## [1.7.0] - 2026-12-06
 
 ### Added
 
@@ -31,7 +86,7 @@ All notable changes to DOVIRA. Dates are the release dates on GitHub.
 
 The sniffing and torrent-selection patterns were inspired by Ghost Downloader 3's behavior, reimplemented from scratch in DOVIRA's own code (clean-room; no Ghost code or assets used).
 
-## [1.6.0] - Unreleased
+## [1.6.0] - 2026-12-06
 
 ### Added
 
@@ -52,7 +107,7 @@ The sniffing and torrent-selection patterns were inspired by Ghost Downloader 3'
 
 The resilience patterns were inspired by Ghost Downloader 3's behavior, reimplemented from scratch in DOVIRA's own code (clean-room; no Ghost code or assets used).
 
-## [1.5.0] - Unreleased
+## [1.5.0] - 2026-12-06
 
 ### Added
 

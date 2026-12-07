@@ -1,9 +1,20 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { logMain } from '../logger.ts'
 import { isValidNetscapeCookiesFile } from '../util/fetchInfoCache.ts'
 import { parseMediaItems, type YtDlpMediaItem } from '../util/mediaItems.ts'
+import { isBareOriginUrl } from '../util/errorTaxonomy.ts'
 
 export type { YtDlpMediaItem } from '../util/mediaItems.ts'
 
@@ -39,6 +50,19 @@ export interface YtDlpInfo {
   ytCategory: string | null
   /** Cobalt-inspired multi-media picker: >1 when the URL is a multi-media post. */
   mediaItems: YtDlpMediaItem[]
+  /** v2.0: chapter markers (Study notes headings). Empty when none. */
+  chapters: { start: number; end: number | null; title: string }[]
+}
+
+/** v2.0: a fetched subtitle track (Study transcript/clip search). */
+export interface YtDlpTranscript {
+  /** Language code of the track that was fetched. */
+  lang: string
+  /** True when it came from auto-generated captions. */
+  auto: boolean
+  /** Raw subtitle file text (SRT when conversion succeeded). */
+  text: string
+  format: 'srt' | 'vtt'
 }
 
 /** Phase 4: one flat-playlist entry (no formats — quality is chosen once). */
@@ -538,6 +562,30 @@ export interface YtDlpNetworkOptions {
  * names ("Chrome-136", "Safari-18.4", ...). Pure — the table's first
  * column is the client name; header/rule lines are skipped.
  */
+/**
+ * v2.0: chapter markers from the info JSON (Study notes headings).
+ * Malformed entries are dropped; a chapter without a title reads
+ * as its position so notes never show a blank heading.
+ */
+export function parseChapters(
+  raw: unknown
+): { start: number; end: number | null; title: string }[] {
+  if (!Array.isArray(raw)) return []
+  const out: { start: number; end: number | null; title: string }[] = []
+  for (const c of raw as Record<string, unknown>[]) {
+    if (!c || typeof c !== 'object') continue
+    const start = typeof c['start_time'] === 'number' ? (c['start_time'] as number) : null
+    if (start === null || !Number.isFinite(start) || start < 0) continue
+    const end = typeof c['end_time'] === 'number' ? (c['end_time'] as number) : null
+    const title =
+      typeof c['title'] === 'string' && (c['title'] as string).trim()
+        ? (c['title'] as string).trim()
+        : `Chapter ${out.length + 1}`
+    out.push({ start, end: end !== null && end > start ? end : null, title })
+  }
+  return out.sort((a, b) => a.start - b.start)
+}
+
 export function parseImpersonateTargets(stdout: string): string[] {
   const out: string[] = []
   for (const line of stdout.split(/\r?\n/)) {
@@ -691,7 +739,7 @@ export class YtDlpManager {
     if (!this.impersonateTargetsCache) {
       this.impersonateTargetsCache = (async (): Promise<string[]> => {
         try {
-          const out = await this.runCapture(['--list-impersonate-targets'], 30_000)
+          const out = await this.runCapture(['--ignore-config', '--list-impersonate-targets'], 30_000)
           return parseImpersonateTargets(out.stdout)
         } catch {
           return []
@@ -703,6 +751,10 @@ export class YtDlpManager {
 
   private baseArgs(override?: NetOverride): string[] {
     const args: string[] = [
+      // Never load the user's yt-dlp config files: DOVIRA passes every
+      // option explicitly, and a planted config could otherwise inject
+      // options such as --exec into every run.
+      '--ignore-config',
       ...this.networkArgs(override),
       '--no-warnings',
       '--no-playlist',
@@ -783,6 +835,12 @@ export class YtDlpManager {
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new YtDlpError('unsupported-url', 'not http(s)')
+    }
+    if (isBareOriginUrl(url.trim())) {
+      // A site's homepage, not a video link (the extension takeover
+      // used to send facebook.com/ from SPA feeds) — clearer than
+      // yt-dlp's "Unsupported URL".
+      throw new YtDlpError('bare-origin', 'site homepage, not a video link')
     }
     // Phase 7: fetchInfo timing — the user reported a 10s fetch (normal
     // 3–5s). Log how long the yt-dlp call itself took so cold-start vs
@@ -877,7 +935,8 @@ export class YtDlpManager {
         Array.isArray(json['categories']) && typeof json['categories'][0] === 'string'
           ? (json['categories'][0] as string)
           : null,
-      mediaItems: parseMediaItems(json)
+      mediaItems: parseMediaItems(json),
+      chapters: parseChapters(json['chapters'])
     }
   }
 
@@ -901,7 +960,7 @@ export class YtDlpManager {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new YtDlpError('unsupported-url', 'not http(s)')
     }
-    const args = [...this.networkArgs(), '--no-warnings', '--flat-playlist', '-J']
+    const args = [...this.networkArgs(), '--ignore-config', '--no-warnings', '--flat-playlist', '-J']
     if (this.denoPath) args.push('--js-runtimes', `deno:${this.denoPath}`)
     args.push('--', url.trim())
     logMain('info', `ytdlp fetchPlaylist spawn: ${this.binaryPath} ${args.join(' ').slice(0, 600)}`)
@@ -961,6 +1020,77 @@ export class YtDlpManager {
             ? (json['channel'] as string)
             : null,
       entries
+    }
+  }
+
+  /**
+   * v2.0 (Study pack): fetch a video's subtitle track as text —
+   * human-made subs first, auto-captions as the fallback. Returns
+   * null when the video has no track in the wanted language (an
+   * honest "no transcript", never an invented one). The download
+   * itself is skipped; only the subtitle file is written, into a
+   * temp dir that is removed before returning.
+   */
+  async fetchTranscript(
+    url: string,
+    lang: string,
+    override?: NetOverride
+  ): Promise<YtDlpTranscript | null> {
+    let parsed: URL
+    try {
+      parsed = new URL(url.trim())
+    } catch {
+      throw new YtDlpError('invalid-url', 'not a URL')
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new YtDlpError('unsupported-url', 'not http(s)')
+    }
+    const wanted = (lang || 'en').trim() || 'en'
+    const dir = mkdtempSync(join(tmpdir(), 'dovira-transcript-'))
+    try {
+      for (const auto of [false, true]) {
+        const args = [
+          ...this.baseArgs(override),
+          '--skip-download',
+          auto ? '--write-auto-subs' : '--write-subs',
+          '--sub-langs',
+          wanted,
+          '--sub-format',
+          'srt/best',
+          '--convert-subs',
+          'srt',
+          '-o',
+          join(dir, 'transcript.%(ext)s'),
+          '--',
+          url.trim()
+        ]
+        const out = await this.runCapture(args, 90_000)
+        if (out.timedOut) throw new YtDlpError('timeout', 'transcript fetch timed out')
+        const file = readdirSync(dir).find((f) => /\.(srt|vtt)$/i.test(f))
+        if (file) {
+          const text = readFileSync(join(dir, file), 'utf-8')
+          if (text.trim().length > 0) {
+            return {
+              lang: wanted,
+              auto,
+              text,
+              format: file.toLowerCase().endsWith('.vtt') ? 'vtt' : 'srt'
+            }
+          }
+        }
+        // Exit non-zero with no file = no track in this language
+        // (or an extraction failure the caller reports honestly).
+        if (out.code !== 0 && auto) {
+          throw new YtDlpError(mapYtDlpError(out.stderr), out.stderr.slice(0, 300))
+        }
+      }
+      return null
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // Temp cleanup is best-effort.
+      }
     }
   }
 

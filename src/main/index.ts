@@ -1,5 +1,6 @@
 import { app, shell, BrowserWindow, dialog, safeStorage, session } from 'electron'
 import { join, dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -20,6 +21,8 @@ import { ClipboardWatcher } from './clipboard.ts'
 import { registerIpc } from './ipc.ts'
 import { LocalApiServer } from './localApi.ts'
 import { RpcServer } from './rpcServer.ts'
+import { LanManager } from './lan/lanManager.ts'
+import { StudyManager } from './study/studyManager.ts'
 import { loadOrCreateRpcToken, regenerateRpcToken } from './secretStore.ts'
 import type { TokenCrypto } from './tokenStore.ts'
 import type { RpcStatus } from './types.ts'
@@ -33,6 +36,7 @@ import {
   getSetupGuideVideoPath
 } from './util/paths.ts'
 import { bringToFront } from './util/bringToFront.ts'
+import { isAllowedAppNavigation, isSafeExternalUrl } from './util/navigationGuard.ts'
 import { applyAutoStart, isAutoLaunched } from './util/autoStart.ts'
 import {
   getExpectedBinaryHashes,
@@ -42,7 +46,7 @@ import {
 } from './security.ts'
 import { AppUpdater } from './updater.ts'
 import { ProgressWindowManager } from './progressWindows.ts'
-import { getYtDlpVersion, updateYtDlpIfOutdated } from './engines/versions.ts'
+import { adoptOfficialYtDlp, getYtDlpVersion, updateYtDlpIfOutdated } from './engines/versions.ts'
 import { initLogger, logMain } from './logger.ts'
 
 let mainWindow: BrowserWindow | null = null
@@ -58,6 +62,10 @@ let clipboardWatcher: ClipboardWatcher | null = null
 let localApi: LocalApiServer | null = null
 /** v1.8: aria2-compatible JSON-RPC server (off unless enabled). */
 let rpcServer: RpcServer | null = null
+/** v1.9: LAN hostel cache manager (inert while sharing is off). */
+let lanManager: LanManager | null = null
+/** v2.0: Study-pack manager (inert while Study mode is off). */
+let studyManager: StudyManager | null = null
 let rpcUserData = ''
 
 /** safeStorage adapter (DPAPI on Windows) — same shape as localApi's. */
@@ -187,6 +195,41 @@ function applyRuntimeSettings(s: Settings): void {
   if (queue) void queue.applySpeedLimits()
   // v1.8: RPC server follows its Settings toggles (start/stop/bind).
   void syncRpcServer(s)
+  // v1.9: LAN sharing follows its Settings toggles (server/discovery).
+  if (lanManager) void lanManager.sync(s)
+}
+
+/**
+ * Pin a window to the app entry page and gate what may leave the app:
+ * window-open requests and navigations to plain http(s) go to the
+ * user's browser, everything else (file:, custom schemes, other local
+ * paths) is refused. Programmatic loadFile/loadURL calls do not emit
+ * will-navigate, so the initial load is unaffected.
+ */
+function guardWindowNavigation(win: BrowserWindow): void {
+  const entryUrl =
+    is.dev && process.env['ELECTRON_RENDERER_URL']
+      ? process.env['ELECTRON_RENDERER_URL']
+      : pathToFileURL(join(__dirname, '../renderer/index.html')).href
+
+  win.webContents.setWindowOpenHandler((details) => {
+    if (isSafeExternalUrl(details.url)) {
+      void shell.openExternal(details.url)
+    } else {
+      logMain('warn', `blocked window-open to non-web URL: ${details.url.slice(0, 120)}`)
+    }
+    return { action: 'deny' }
+  })
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isAllowedAppNavigation(url, entryUrl)) return
+    event.preventDefault()
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url)
+    } else {
+      logMain('warn', `blocked navigation to non-app URL: ${url.slice(0, 120)}`)
+    }
+  })
 }
 
 function createWindow(): void {
@@ -308,10 +351,7 @@ function createWindow(): void {
     })()
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
-    return { action: 'deny' }
-  })
+  guardWindowNavigation(mainWindow)
 
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.
@@ -354,6 +394,8 @@ function createProgressWindow(id: string): BrowserWindow {
   win.webContents.on('preload-error', (_event, preloadPath, error) => {
     logMain('error', `preload-error (progress window ${id}): ${preloadPath}: ${error.message}`)
   })
+
+  guardWindowNavigation(win)
 
   // Same entry as the main window — the ?progress= query switches the
   // renderer to the single-download ProgressWindow component.
@@ -473,8 +515,31 @@ app.whenReady().then(() => {
     loadEngineHashOverrides(userData),
     currentPlatform()
   )
-    .then((results) => {
-      for (const r of results) {
+    .then(async (results) => {
+      // Heal: a genuine official yt-dlp with no recorded override
+      // (updated outside the app — dev run, manual replace, a build
+      // that packaged a pre-updated binary) reads as a mismatch.
+      // Verify it against yt-dlp's official SHA2-256SUMS; on a match
+      // record the hash and treat it as ok. A tampered file can
+      // never match the official sums, so the warning below still
+      // fires for it (and when offline, adoption simply does not
+      // happen and the warning stands).
+      let healed = results
+      const yt = results.find((r) => r.name === 'yt-dlp' && r.status === 'mismatch')
+      if (yt && ytDlpBinary) {
+        const adopted = await adoptOfficialYtDlp({
+          ytDlpPath: ytDlpBinary,
+          userData,
+          recordHashOverride: recordEngineHashOverride
+        })
+        if (adopted) {
+          healed = results.map((r) =>
+            r === yt ? { ...r, status: 'ok' as const, expected: r.actual } : r
+          )
+          logMain('info', `binary check: yt-dlp adopted official ${adopted} (hash recorded)`)
+        }
+      }
+      for (const r of healed) {
         if (r.status === 'ok') logMain('info', `binary check: ${r.name} ok`)
         else if (r.status === 'unknown')
           logMain('warn', `binary check: ${r.name} has no known-good hash — cannot verify`)
@@ -484,7 +549,7 @@ app.whenReady().then(() => {
             `binary check: ${r.name} ${r.status} (expected ${r.expected ?? 'n/a'}, actual ${r.actual ?? 'n/a'})`
           )
       }
-      const bad = results.filter((r) => r.status === 'mismatch' || r.status === 'missing')
+      const bad = healed.filter((r) => r.status === 'mismatch' || r.status === 'missing')
       if (bad.length > 0) {
         void dialog.showMessageBox({
           type: 'warning',
@@ -508,7 +573,11 @@ app.whenReady().then(() => {
       binDir,
       ytDlpPath: ytDlpBinary as string,
       userData,
-      recordHashOverride: recordEngineHashOverride
+      recordHashOverride: recordEngineHashOverride,
+      knownGoodHash:
+        loadEngineHashOverrides(userData)['yt-dlp'] ??
+        getExpectedBinaryHashes()[currentPlatform()]?.['yt-dlp'] ??
+        null
     })
     lastEngineAutoUpdate = {
       checked: outcome.checked,
@@ -592,6 +661,49 @@ app.whenReady().then(() => {
   queue = new QueueManager(db, settings, aria2, ytdlp)
   // v1.8: the queue reads the Gemini key through safeStorage.
   queue.setTokenCrypto(makeTokenCrypto())
+  // v1.9: LAN hostel cache — inert until Settings turns sharing on.
+  lanManager = new LanManager({
+    db,
+    settings,
+    tokenCrypto: makeTokenCrypto(),
+    queue,
+    version: app.getVersion(),
+    onStatusChanged: () => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:lan:status')
+      }
+    },
+    onPairRequest: (req) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:lan:pair-request', req)
+      }
+    },
+    toast: (t) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:toast', t)
+      }
+    }
+  })
+  queue.setLanManager(lanManager)
+  // v2.0: Study pack — inert until Settings turns Study mode on.
+  studyManager = new StudyManager({
+    db,
+    settings,
+    queue,
+    ytdlp,
+    tokenCrypto: makeTokenCrypto(),
+    toast: (t) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:toast', t)
+      }
+    },
+    onCoursesChanged: () => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        w.webContents.send('dovira:study:courses')
+      }
+    }
+  })
+  queue.setStudyManager(studyManager)
   rpcUserData = userData
   // Fix 2(a): resume rows left 'queued' by a previous session. The
   // constructor deliberately never pumps (tests construct a second
@@ -739,6 +851,10 @@ app.whenReady().then(() => {
     onSettingsChanged: (s) => applyRuntimeSettings(s),
     getLastEngineAutoUpdate: () => lastEngineAutoUpdate,
     getImpersonateStatus,
+    // v1.9: LAN hostel cache manager (Settings > LAN sharing).
+    lanManager,
+    // v2.0: Study-pack manager (Settings > Study + Study page).
+    studyManager,
     // v1.8: RPC status + token regeneration for Settings > Automation.
     getRpcStatus: () => rpcStatus(),
     regenerateRpcToken: () => {
@@ -833,6 +949,11 @@ app.on('before-quit', () => {
   }
   try {
     void rpcServer?.stop()
+  } catch {
+    // Never block quitting on cleanup.
+  }
+  try {
+    void lanManager?.shutdown()
   } catch {
     // Never block quitting on cleanup.
   }

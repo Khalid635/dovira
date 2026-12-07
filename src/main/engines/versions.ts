@@ -30,7 +30,7 @@ export function getAria2Version(binaryPath: string): Promise<string | null> {
 
 /** `yt-dlp --version` prints just the version, e.g. "2026.11.23". */
 export function getYtDlpVersion(binaryPath: string): Promise<string | null> {
-  return runVersion(binaryPath, ['--version'], /([0-9]{4}\.[0-9]{2}\.[0-9]{2})/)
+  return runVersion(binaryPath, ['--ignore-config', '--version'], /([0-9]{4}\.[0-9]{2}\.[0-9]{2})/)
 }
 
 /** `ffmpeg version 9.0.2 ...` → "9.0.2". BtbN prints `n9.0.2-...` — allow the 'n' prefix. */
@@ -272,6 +272,8 @@ export interface YtDlpAutoUpdateDeps {
   userData: string
   /** Records the new binary's hash so the startup integrity check never mistakes our own update for tampering. */
   recordHashOverride?: (userData: string, name: string, hash: string) => boolean
+  /** Hash the startup check currently trusts (recorded override, else the bundled manifest). When the on-disk binary already matches it, no adoption fetch is needed. */
+  knownGoodHash?: string | null
 }
 
 /**
@@ -293,6 +295,24 @@ export async function updateYtDlpIfOutdated(deps: YtDlpAutoUpdateDeps): Promise<
     return { checked: false, updated: false, version: current, error: reason }
   }
   if (current === latest) {
+    // A genuine official binary can sit on disk with no override on
+    // record (dev run, manual replace, a build that packaged a
+    // pre-updated binary) — the startup check then warns on every
+    // launch, and this early return used to make that permanent.
+    // Adopt it (official-sums verified) when its hash drifted from
+    // the trusted one.
+    try {
+      const hash = (await sha256File(join(deps.binDir, ENGINE_FILES['yt-dlp']))).toLowerCase()
+      if (!deps.knownGoodHash || hash !== deps.knownGoodHash.toLowerCase()) {
+        await adoptOfficialYtDlp({
+          ytDlpPath: deps.ytDlpPath,
+          userData: deps.userData,
+          recordHashOverride: deps.recordHashOverride
+        })
+      }
+    } catch {
+      // Best effort — adoption is a heal, never a failure path.
+    }
     return { checked: true, updated: false, version: current }
   }
   const result = await updateYtDlp(deps.binDir)
@@ -306,4 +326,50 @@ export async function updateYtDlpIfOutdated(deps: YtDlpAutoUpdateDeps): Promise<
     // Best effort — the next startup integrity check may warn once.
   }
   return { checked: true, updated: true, version: result.version ?? latest }
+}
+
+export interface YtDlpAdoptionDeps {
+  ytDlpPath: string
+  userData: string
+  recordHashOverride?: (userData: string, name: string, hash: string) => boolean
+}
+
+/**
+ * Adopt a genuine official yt-dlp that the startup integrity check
+ * would otherwise flag as tampered: a binary updated outside the
+ * app's own updater (dev run, manual replace, a build that packaged
+ * a pre-updated binary) has no recorded override, so every startup
+ * warned forever. The file is trusted ONLY when its SHA-256 matches
+ * yt-dlp's official SHA2-256SUMS for the version the binary itself
+ * reports; the hash is then recorded as an override so future
+ * startups verify clean. A tampered file can never match the
+ * official sums, so tamper detection is unchanged. Returns the
+ * adopted version, or null when adoption did not happen (offline,
+ * unreadable version, hash not official). Never throws.
+ */
+export async function adoptOfficialYtDlp(deps: YtDlpAdoptionDeps): Promise<string | null> {
+  try {
+    const version = await getYtDlpVersion(deps.ytDlpPath)
+    if (!version || !/^\d{4}\.\d{2}\.\d{2}$/.test(version)) return null
+    const file = ENGINE_FILES['yt-dlp']
+    const res = await fetch(
+      `https://github.com/yt-dlp/yt-dlp/releases/download/${version}/SHA2-256SUMS`,
+      {
+        headers: { 'User-Agent': 'DOVIRA-engine-update/1.0' },
+        signal: AbortSignal.timeout(15_000)
+      }
+    )
+    if (!res.ok) return null
+    const sums = await res.text()
+    const line = sums.split(/\r?\n/).find((l) => l.trim().endsWith(file))
+    if (!line) return null
+    const official = line.split(/\s+/)[0]?.toLowerCase()
+    if (!official || !/^[0-9a-f]{64}$/.test(official)) return null
+    const actual = (await sha256File(deps.ytDlpPath)).toLowerCase()
+    if (actual !== official) return null
+    deps.recordHashOverride?.(deps.userData, 'yt-dlp', actual)
+    return version
+  } catch {
+    return null
+  }
 }

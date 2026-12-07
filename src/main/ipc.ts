@@ -41,6 +41,9 @@ import { emptyRule, mergeModelRule, type RuleItem } from './smart/batchRules.ts'
 import { GEMINI_KEY_KEYS, loadSecret, storeSecret } from './secretStore.ts'
 import { safeStorage } from 'electron'
 import type { TokenCrypto } from './tokenStore.ts'
+import type { LanManager } from './lan/lanManager.ts'
+import type { StudyManager } from './study/studyManager.ts'
+import { parseHostPort } from './lan/netUtil.ts'
 
 /** safeStorage adapter for secretStore (same shape as index/localApi). */
 const secretCrypto: TokenCrypto = {
@@ -104,6 +107,10 @@ export interface IpcDeps {
   getLastEngineAutoUpdate: () => EngineAutoUpdateStatus | null
   /** v1.6: yt-dlp impersonation support + active target (Settings > Engines). */
   getImpersonateStatus: () => Promise<ImpersonateStatus>
+  /** v1.9: LAN hostel cache manager (Settings > LAN sharing). */
+  lanManager: LanManager
+  /** v2.0: Study-pack manager (Settings > Study + Study page). */
+  studyManager: StudyManager
   /** v1.8: RPC server status (Settings > Automation). */
   getRpcStatus: () => RpcStatus
   /** v1.8: regenerate the RPC token; returns the fresh status. */
@@ -131,13 +138,41 @@ export function registerIpc(deps: IpcDeps): void {
     'dovira:downloads:add',
     async (_e, url: unknown, saveDir: unknown, opts: unknown) => {
       if (typeof url !== 'string') return { ok: false, error: 'invalid-url' }
+      const o = (opts ?? {}) as {
+        skipDuplicateCheck?: unknown
+        category?: unknown
+        lanPeerId?: unknown
+        lanPeerName?: unknown
+        lanHash?: unknown
+        lanSize?: unknown
+        lanFiles?: unknown
+      }
+      // v1.9: LAN fetch plan from the Add-dialog chip — main
+      // re-validates every field (peer id shape, hash shape, sizes).
+      const lanFiles = Array.isArray(o.lanFiles)
+        ? o.lanFiles
+            .filter(
+              (f): f is { path: string; size: number; sha256: string } =>
+                f !== null &&
+                typeof f === 'object' &&
+                typeof (f as { path?: unknown }).path === 'string' &&
+                typeof (f as { size?: unknown }).size === 'number' &&
+                (f as { size: number }).size > 0 &&
+                typeof (f as { sha256?: unknown }).sha256 === 'string' &&
+                /^[0-9a-f]{64}$/.test((f as { sha256: string }).sha256)
+            )
+            .slice(0, 512)
+        : undefined
       const res = await queue.add(url, typeof saveDir === 'string' ? saveDir : undefined, {
-        skipDuplicateCheck:
-          (opts as { skipDuplicateCheck?: unknown } | null)?.skipDuplicateCheck === true,
-        category:
-          typeof (opts as { category?: unknown } | null)?.category === 'string'
-            ? ((opts as { category?: unknown }).category as string)
-            : null
+        skipDuplicateCheck: o.skipDuplicateCheck === true,
+        category: typeof o.category === 'string' ? o.category : null,
+        lanPeerId:
+          typeof o.lanPeerId === 'string' && o.lanPeerId.length <= 64 ? o.lanPeerId : undefined,
+        lanPeerName: typeof o.lanPeerName === 'string' ? o.lanPeerName.slice(0, 80) : undefined,
+        lanHash:
+          typeof o.lanHash === 'string' && /^[0-9a-f]{64}$/.test(o.lanHash) ? o.lanHash : undefined,
+        lanSize: typeof o.lanSize === 'number' && o.lanSize > 0 ? Math.floor(o.lanSize) : undefined,
+        lanFiles: lanFiles && lanFiles.length > 0 ? lanFiles : undefined
       })
       // Dialog-first extension flow: a plain file / torrent the dialog
       // just confirmed carries per-link headers (User-Agent / Referer /
@@ -439,6 +474,116 @@ export function registerIpc(deps: IpcDeps): void {
   )
   ipcMain.handle('dovira:rpc:status', () => deps.getRpcStatus())
   ipcMain.handle('dovira:rpc:regenerate', () => deps.regenerateRpcToken())
+  // v1.9: LAN hostel cache (Settings > LAN sharing + Add-dialog chip
+  // + drawer QR share). Inputs re-validated; peer ids are instance
+  // ids (never paths), hosts must parse as host:port.
+  ipcMain.handle('dovira:lan:status', () => deps.lanManager.status())
+  ipcMain.handle('dovira:lan:pairStart', (_e, hostPort: unknown) => {
+    if (typeof hostPort !== 'string') return { ok: false, error: 'invalid' }
+    const hp = parseHostPort(hostPort.trim())
+    if (!hp) return { ok: false, error: 'invalid' }
+    return deps.lanManager.pairStart(hp.host, hp.port)
+  })
+  ipcMain.handle('dovira:lan:pairAccept', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64
+      ? deps.lanManager.pairAccept(id)
+      : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:lan:pairReject', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64 ? deps.lanManager.pairReject(id) : false
+  )
+  ipcMain.handle('dovira:lan:revoke', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64 ? deps.lanManager.revokePeer(id) : false
+  )
+  ipcMain.handle('dovira:lan:lookup', (_e, url: unknown, sha: unknown) =>
+    typeof url === 'string'
+      ? deps.lanManager.lookup(url.slice(0, 4096), typeof sha === 'string' ? sha : null)
+      : null
+  )
+  ipcMain.handle('dovira:lan:lookupTorrent', (_e, id: unknown) => {
+    if (typeof id !== 'string') return null
+    const d = queue.getDownload(id)
+    return d ? deps.lanManager.lookupTorrent(d) : null
+  })
+  ipcMain.handle('dovira:lan:browse', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64 ? deps.lanManager.browse(id) : null
+  )
+  ipcMain.handle('dovira:lan:createShare', (_e, id: unknown, minutes: unknown) =>
+    typeof id === 'string'
+      ? deps.lanManager.createShare(
+          id,
+          typeof minutes === 'number' ? Math.min(1440, Math.max(1, Math.floor(minutes))) : 60
+        )
+      : null
+  )
+  ipcMain.handle('dovira:lan:shareStatus', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.lanManager.shareStatus(id) : null
+  )
+  ipcMain.handle('dovira:lan:stopShare', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.lanManager.stopShare(id) : false
+  )
+  // v2.0: Study pack (optional module — every handler refuses
+  // while Study mode is off; inputs re-validated, sizes capped).
+  ipcMain.handle('dovira:study:status', () => deps.studyManager.status())
+  ipcMain.handle('dovira:study:planCourse', (_e, url: unknown) =>
+    typeof url === 'string' && url.length <= 4096
+      ? deps.studyManager.planCourseFromUrl(url)
+      : { ok: false, error: 'invalid-url' }
+  )
+  ipcMain.handle(
+    'dovira:study:addCourse',
+    (_e, url: unknown, selected: unknown, opts: unknown) => {
+      if (typeof url !== 'string' || url.length > 4096) return { ok: false, error: 'invalid-url' }
+      const indexes = Array.isArray(selected)
+        ? selected.filter((n): n is number => typeof n === 'number' && n >= 1 && n <= 5000).slice(0, 500)
+        : null
+      const o = (opts ?? {}) as { quality?: unknown; subtitles?: unknown }
+      return deps.studyManager.addCourseFromUrl(url, indexes, {
+        quality: typeof o.quality === 'string' ? o.quality.slice(0, 8) : undefined,
+        subtitles: typeof o.subtitles === 'boolean' ? o.subtitles : undefined
+      })
+    }
+  )
+  ipcMain.handle('dovira:study:listCourses', () => deps.studyManager.listCourses())
+  ipcMain.handle('dovira:study:resumeCourse', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64
+      ? deps.studyManager.resumeCourse(id)
+      : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:removeCourse', (_e, id: unknown) =>
+    typeof id === 'string' && id.length <= 64
+      ? deps.studyManager.removeCourse(id)
+      : { ok: false }
+  )
+  ipcMain.handle('dovira:study:searchTranscript', (_e, url: unknown, query: unknown) =>
+    typeof url === 'string' && url.length <= 4096 && typeof query === 'string'
+      ? deps.studyManager.searchTranscript(url, query.slice(0, 200))
+      : { ok: false, error: 'invalid-url', matches: [] }
+  )
+  ipcMain.handle('dovira:study:addClip', (_e, url: unknown, start: unknown, end: unknown) =>
+    typeof url === 'string' &&
+    url.length <= 4096 &&
+    typeof start === 'number' &&
+    typeof end === 'number' &&
+    start >= 0 &&
+    end > start &&
+    end - start <= 6 * 3600
+      ? deps.studyManager.addClip(url, start, end)
+      : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:translate', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.studyManager.translateDownload(id) : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:readNotes', (_e, id: unknown) =>
+    typeof id === 'string' ? deps.studyManager.readNotes(id) : { ok: false, error: 'invalid' }
+  )
+  ipcMain.handle('dovira:study:exportAnki', (_e, target: unknown) => {
+    const t = (target ?? {}) as { courseId?: unknown; downloadId?: unknown }
+    return deps.studyManager.exportAnki({
+      courseId: typeof t.courseId === 'string' ? t.courseId.slice(0, 64) : undefined,
+      downloadId: typeof t.downloadId === 'string' ? t.downloadId.slice(0, 64) : undefined
+    })
+  })
   // AI Assistant (post-v1.0, v1.1.0): one question → structured answer.
   // Main re-validates the input; the question is capped at 500 chars.
   ipcMain.handle('dovira:assistant:ask', (_e, question: unknown) =>
