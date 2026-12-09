@@ -1,3 +1,4 @@
+import { initI18n, t, type ExtLanguage } from './i18n.js'
 import {
   groupResources,
   isSupportedUrl,
@@ -6,6 +7,8 @@ import {
 } from './lib.js'
 
 // chrome.* types come from ./chrome.d.ts (included via tsconfig).
+
+let LANG: ExtLanguage = 'en'
 
 interface PageLink {
   url: string
@@ -183,7 +186,7 @@ function checkboxRow(opts: {
   text.appendChild(meta)
   const btn = document.createElement('button')
   btn.type = 'button'
-  btn.textContent = 'Download'
+  btn.textContent = t(LANG, 'btn.download')
   btn.addEventListener('click', () => opts.onDownload(btn))
   row.appendChild(box)
   row.appendChild(text)
@@ -194,9 +197,9 @@ function checkboxRow(opts: {
 function downloadOne(url: string, referer: string | undefined, btn: HTMLButtonElement): void {
   if (!isSupportedUrl(url)) return
   btn.disabled = true
-  btn.textContent = 'Sending…'
+  btn.textContent = t(LANG, 'btn.sending')
   void sendUrls([url], referer).then((r) => {
-    btn.textContent = r.sent > 0 ? 'Sent ✓' : 'Failed'
+    btn.textContent = r.sent > 0 ? t(LANG, 'btn.sent') : t(LANG, 'btn.failed')
     if (r.sent === 0) btn.disabled = false
   })
 }
@@ -204,17 +207,17 @@ function downloadOne(url: string, referer: string | undefined, btn: HTMLButtonEl
 function kindLabel(r: DisplayResource): string {
   switch (r.kind) {
     case 'hls':
-      return 'HLS stream'
+      return t(LANG, 'kind.hls')
     case 'dash':
-      return 'DASH stream'
+      return t(LANG, 'kind.dash')
     case 'video':
-      return 'Video'
+      return t(LANG, 'kind.video')
     case 'audio':
-      return 'Audio'
+      return t(LANG, 'kind.audio')
     case 'subtitle':
-      return 'Subtitles'
+      return t(LANG, 'kind.subtitle')
     case 'image':
-      return 'Image'
+      return t(LANG, 'kind.image')
     default:
       return r.kind
   }
@@ -222,15 +225,16 @@ function kindLabel(r: DisplayResource): string {
 
 async function main(): Promise<void> {
   wireTabs()
+  LANG = await initI18n(document)
   const pingRes = await ping()
   if (pingRes.ok) {
-    setStatus('Connected to DOVIRA', true)
+    setStatus(t(LANG, 'status.connected'), true)
   } else if (pingRes.error === 'unauthorized') {
-    setStatus('Not paired — paste the token in Options.', false)
+    setStatus(t(LANG, 'status.notPaired'), false)
   } else if (pingRes.error === 'app-not-running') {
-    setStatus('DOVIRA app is not running — start the desktop app.', false)
+    setStatus(t(LANG, 'status.appNotRunning'), false)
   } else {
-    setStatus('Could not reach the DOVIRA app.', false)
+    setStatus(t(LANG, 'status.couldNotReach'), false)
   }
 
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
@@ -238,7 +242,7 @@ async function main(): Promise<void> {
   if (!tab?.id) {
     emptyTasksEl.hidden = false
     emptyResourcesEl.hidden = false
-    emptyResourcesEl.textContent = 'No active tab to inspect.'
+    emptyResourcesEl.textContent = t(LANG, 'empty.noTab')
     emptyImagesEl.hidden = false
     return
   }
@@ -256,7 +260,7 @@ async function main(): Promise<void> {
   } catch {
     // Restricted pages (chrome://, store pages) refuse script injection.
     emptyTasksEl.hidden = false
-    emptyTasksEl.textContent = 'Cannot read links on this page.'
+    emptyTasksEl.textContent = t(LANG, 'empty.linksBlocked')
   }
   if (links.length === 0 && emptyTasksEl.hidden) emptyTasksEl.hidden = false
   for (const link of links) {
@@ -272,7 +276,7 @@ async function main(): Promise<void> {
     text.appendChild(url)
     const btn = document.createElement('button')
     btn.type = 'button'
-    btn.textContent = 'Send to app'
+    btn.textContent = t(LANG, 'btn.sendToApp')
     btn.addEventListener('click', () => downloadOne(link.url, tab.url, btn))
     row.appendChild(text)
     row.appendChild(btn)
@@ -297,28 +301,32 @@ async function main(): Promise<void> {
   const sniffedImages = display.filter((r) => r.kind === 'image')
 
   const resourcesTab = document.getElementById('tab-resources') as HTMLButtonElement
-  if (media.length > 0) resourcesTab.textContent = `Resources (${media.length})`
+  if (media.length > 0) resourcesTab.textContent = t(LANG, 'tab.resourcesCount', { n: media.length })
 
   const selectedResources = new Set<string>()
   const syncResourcesBtn = (): void => {
     resourcesDownloadBtn.disabled = selectedResources.size === 0
     resourcesDownloadBtn.textContent =
       selectedResources.size > 0
-        ? `Download selected (${selectedResources.size})`
-        : 'Download selected'
+        ? t(LANG, 'btn.downloadSelectedCount', { n: selectedResources.size })
+        : t(LANG, 'btn.downloadSelected')
   }
   if (media.length === 0) {
     emptyResourcesEl.hidden = false
     emptyResourcesEl.textContent = sniffingEnabled
-      ? 'No media detected on this page yet. Play a video or reload the page — DOVIRA lists video, audio, and stream links as the page loads them.'
-      : 'Media sniffing is off. Turn it on in the extension Options to list media on pages.'
+      ? t(LANG, 'empty.noMedia')
+      : t(LANG, 'empty.sniffingOff')
   }
   for (const r of media) {
     const metaParts = [kindLabel(r)]
     if (r.resolution) metaParts.push(r.resolution)
     if (r.size !== null) metaParts.push(formatBytes(r.size))
     if (r.segmentCount > 0)
-    metaParts.push(r.segmentCount === 1 ? '1 segment' : `${r.segmentCount} segments`)
+    metaParts.push(
+      r.segmentCount === 1
+        ? t(LANG, 'meta.segmentOne')
+        : t(LANG, 'meta.segments', { n: r.segmentCount })
+    )
     metaParts.push(hostOf(r.url))
     resourcesEl.appendChild(
       checkboxRow({
@@ -337,10 +345,12 @@ async function main(): Promise<void> {
     const urls = [...selectedResources]
     if (urls.length === 0) return
     resourcesDownloadBtn.disabled = true
-    resourcesDownloadBtn.textContent = 'Sending…'
+    resourcesDownloadBtn.textContent = t(LANG, 'btn.sending')
     void sendUrls(urls, tab.url).then((r) => {
       resourcesDownloadBtn.textContent =
-        r.failed === 0 ? `Sent ${r.sent} ✓` : `Sent ${r.sent}, failed ${r.failed}`
+        r.failed === 0
+          ? t(LANG, 'btn.sentCount', { n: r.sent })
+          : t(LANG, 'btn.sentFailed', { sent: r.sent, failed: r.failed })
       syncResourcesBtn()
     })
   })
@@ -352,8 +362,7 @@ async function main(): Promise<void> {
         selectedResources.clear()
         syncResourcesBtn()
         emptyResourcesEl.hidden = false
-        emptyResourcesEl.textContent =
-          'Cleared. Reload the page or play media to detect resources again.'
+        emptyResourcesEl.textContent = t(LANG, 'empty.cleared')
       })
       .catch(() => undefined)
   })
@@ -386,16 +395,18 @@ async function main(): Promise<void> {
     }
   }
   const imagesTab = document.getElementById('tab-images') as HTMLButtonElement
-  if (imageUrls.size > 0) imagesTab.textContent = `Images (${imageUrls.size})`
+  if (imageUrls.size > 0) imagesTab.textContent = t(LANG, 'tab.imagesCount', { n: imageUrls.size })
   const selectedImages = new Set<string>()
   const syncImagesBtn = (): void => {
     imagesDownloadBtn.disabled = selectedImages.size === 0
     imagesDownloadBtn.textContent =
-      selectedImages.size > 0 ? `Download selected (${selectedImages.size})` : 'Download selected'
+      selectedImages.size > 0
+        ? t(LANG, 'btn.downloadSelectedCount', { n: selectedImages.size })
+        : t(LANG, 'btn.downloadSelected')
   }
   if (imageUrls.size === 0) emptyImagesEl.hidden = false
   for (const [url, info] of imageUrls) {
-    const metaParts = ['Image']
+    const metaParts = [t(LANG, 'kind.image')]
     if (info.width > 0 && info.height > 0) metaParts.push(`${info.width}×${info.height}`)
     if (info.size !== null) metaParts.push(formatBytes(info.size))
     metaParts.push(hostOf(url))
@@ -416,10 +427,12 @@ async function main(): Promise<void> {
     const urls = [...selectedImages]
     if (urls.length === 0) return
     imagesDownloadBtn.disabled = true
-    imagesDownloadBtn.textContent = 'Sending…'
+    imagesDownloadBtn.textContent = t(LANG, 'btn.sending')
     void sendUrls(urls, tab.url).then((r) => {
       imagesDownloadBtn.textContent =
-        r.failed === 0 ? `Sent ${r.sent} ✓` : `Sent ${r.sent}, failed ${r.failed}`
+        r.failed === 0
+          ? t(LANG, 'btn.sentCount', { n: r.sent })
+          : t(LANG, 'btn.sentFailed', { sent: r.sent, failed: r.failed })
       syncImagesBtn()
     })
   })

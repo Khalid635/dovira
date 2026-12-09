@@ -153,11 +153,15 @@ async function syncExtensionSettings(): Promise<void> {
       ok?: boolean
       floatingButton?: boolean
       interceptDownloads?: boolean
+      language?: string
     }
     if (!data.ok) return
     await chrome.storage.local.set({
       floatingButton: data.floatingButton === true,
-      interceptDownloads: data.interceptDownloads === true
+      interceptDownloads: data.interceptDownloads === true,
+      // The popup and options pages follow the app's UI language while a
+      // synced value exists; i18n.ts falls back to the browser language.
+      language: data.language === 'bn' ? 'bn' : data.language === 'en' ? 'en' : undefined
     })
   } catch {
     // App not running — keep the cached values.
