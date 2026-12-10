@@ -82,42 +82,36 @@
   </head>
   <body>
     <h1>DOVIRA — Options</h1>
-    <p class="hint">
-      Pair this extension with the DOVIRA desktop app: copy the pairing token from the app (Settings
-      &gt; Browser &amp; Cookies) and paste it here. The app must be running on this PC.
-    </p>
-    <label for="token">Pairing token</label>
+    <p class="hint" data-i18n="hint.pairing">Pair this extension with the DOVIRA desktop app: copy the pairing token from the app (Settings
+      &gt; Browser &amp; Cookies) and paste it here. The app must be running on this PC.</p>
+    <label for="token" data-i18n="label.token">Pairing token</label>
     <input
       id="token"
       type="password"
       autocomplete="off"
-      placeholder="Paste the token from the app"
+      placeholder="Paste the token from the app" data-i18n-placeholder="label.tokenPlaceholder"
     />
-    <label for="port">Local API port</label>
+    <label for="port" data-i18n="label.port">Local API port</label>
     <input id="port" type="number" min="1" max="65535" value="17530" />
-    <p class="hint">
-      Floating button and download intercept are controlled from the DOVIRA app (Settings &gt; Setup
-      &amp; diagnostics).
-    </p>
+    <p class="hint" data-i18n="hint.controls">Floating button and download intercept are controlled from the DOVIRA app (Settings &gt; Setup
+      &amp; diagnostics).</p>
     <div class="check">
       <input id="sniffing" type="checkbox" checked />
-      <label for="sniffing" style="margin: 0">Media sniffing (list videos, streams, and images in the popup)</label>
+      <label for="sniffing" style="margin: 0" data-i18n="label.sniffing">Media sniffing (list videos, streams, and images in the popup)</label>
     </div>
-    <p class="hint">
-      Sniffing watches the media your pages load (video, audio, HLS/DASH streams, images) and lists
+    <p class="hint" data-i18n="hint.sniffing">Sniffing watches the media your pages load (video, audio, HLS/DASH streams, images) and lists
       it in the popup's Resources and Images tabs, with a count on the toolbar icon. It is
       <strong>local-only</strong>: the list stays in your browser's memory, is cleared when you
       navigate or close the tab, and nothing leaves this machine except a download you explicitly
       send to the DOVIRA app. Turn it off here and collection stops immediately. New permissions in
       this version: <em>webRequest</em> (observe media responses to classify them — never blocks or
       changes requests) and <em>tabs</em> (know which tab a resource belongs to, clear lists on
-      navigation, show the badge count).
-    </p>
+      navigation, show the badge count).</p>
     <div class="row">
-      <button id="save" type="button">Save</button>
-      <button id="test" type="button" class="ghost">Test connection</button>
+      <button id="save" type="button" data-i18n="btn.save">Save</button>
+      <button id="test" type="button" class="ghost" data-i18n="btn.test">Test connection</button>
     </div>
-    <div id="status">Not saved yet.</div>
+    <div id="status" data-i18n="status.notSaved">Not saved yet.</div>
     <script type="module" src="options.js"></script>
   </body>
 </html>

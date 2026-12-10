@@ -29,30 +29,30 @@
   </head>
   <body>
     <h1>DOVIRA</h1>
-    <div id="status">Checking app…</div>
+    <div id="status" data-i18n="status.checking">Checking app…</div>
     <div class="tabs" role="tablist">
-      <button class="tab active" id="tab-tasks" type="button">Tasks</button>
-      <button class="tab" id="tab-resources" type="button">Resources</button>
-      <button class="tab" id="tab-images" type="button">Images</button>
+      <button class="tab active" id="tab-tasks" type="button" data-i18n="tab.tasks">Tasks</button>
+      <button class="tab" id="tab-resources" type="button" data-i18n="tab.resources">Resources</button>
+      <button class="tab" id="tab-images" type="button" data-i18n="tab.images">Images</button>
     </div>
     <div class="pane" id="pane-tasks">
       <div id="links"></div>
-      <div class="empty" id="empty-tasks" hidden>No links on this page. Open a page with links or a video, then try again.</div>
+      <div class="empty" id="empty-tasks" hidden data-i18n="empty.noLinksHint">No links on this page. Open a page with links or a video, then try again.</div>
     </div>
     <div class="pane" id="pane-resources" hidden>
       <div class="toolbar">
-        <button id="resources-download" type="button" disabled>Download selected</button>
-        <button id="resources-clear" type="button" class="ghost">Clear</button>
+        <button id="resources-download" type="button" disabled data-i18n="btn.downloadSelected">Download selected</button>
+        <button id="resources-clear" type="button" class="ghost" data-i18n="btn.clear">Clear</button>
       </div>
       <div id="resources"></div>
       <div class="empty" id="empty-resources" hidden></div>
     </div>
     <div class="pane" id="pane-images" hidden>
       <div class="toolbar">
-        <button id="images-download" type="button" disabled>Download selected</button>
+        <button id="images-download" type="button" disabled data-i18n="btn.downloadSelected">Download selected</button>
       </div>
       <div id="images"></div>
-      <div class="empty" id="empty-images" hidden>No images found on this page yet. Scroll or reload the page so images load.</div>
+      <div class="empty" id="empty-images" hidden data-i18n="empty.noImagesHint">No images found on this page yet. Scroll or reload the page so images load.</div>
     </div>
     <script type="module" src="popup.js"></script>
   </body>
