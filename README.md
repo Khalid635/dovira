@@ -66,7 +66,7 @@ All screenshots are real captures of the app (v1.3.1, Mint light theme unless no
 
 ## Install
 
-Get the installer for your OS from the [Releases page](https://github.com/Khalid635/dovira/releases) (every release is a pre-release, with a SHA-256 checksum file — `checksums.txt` — next to the installers).
+Get the installer for your OS from the [Releases page](https://github.com/Khalid635/dovira/releases) (every release ships with a SHA-256 checksum file — `checksums.txt` — next to the installers).
 
 - **Windows:** `dovira-<version>-setup.exe` (NSIS installer).
 - **macOS:** `dovira-<version>.dmg` (Intel x86_64; Apple Silicon runs it through Rosetta 2). The dmg is **unsigned** (no paid Apple Developer account), so Gatekeeper blocks the first launch: **right-click the app and choose Open** (or run `xattr -d com.apple.quarantine /Applications/dovira.app` in Terminal) — then it opens normally.
