@@ -39,7 +39,7 @@ DOVIRA is a free, open-source AI download manager for Windows, macOS and Linux. 
 
 ## Status
 
-**Latest release: v1.4.3** (pre-release). v2.0.0 is built and in final verification — it is not released yet, and `main` is ahead of the latest release. Everything in the master plan through v1.4.3 is built and tested — see the [Releases page](https://github.com/Khalid635/dovira/releases) and [CHANGELOG.md](CHANGELOG.md). Highlights of v1.4.1: a separate progress window opens on every download start (filename, size, %, speed, ETA, Pause/Resume/Cancel), and the extension floating button now opens the Add dialog so you pick video quality or Audio (MP3) before downloading. In v1.4.2, clicking the floating button also brings the app window to the front, so the Add dialog with the quality/audio choice appears at once instead of staying behind the browser. In v1.4.3, the app starts with Windows automatically (always on, no toggle) and opens hidden to the tray, so the extension is ready without opening the app.
+**Latest release: v2.0.0** (stable, released 7 December 2026 — see the [Releases page](https://github.com/Khalid635/dovira/releases)). Everything in the master plan through v1.4.3 is built and tested — see the [Releases page](https://github.com/Khalid635/dovira/releases) and [CHANGELOG.md](CHANGELOG.md). Highlights of v1.4.1: a separate progress window opens on every download start (filename, size, %, speed, ETA, Pause/Resume/Cancel), and the extension floating button now opens the Add dialog so you pick video quality or Audio (MP3) before downloading. In v1.4.2, clicking the floating button also brings the app window to the front, so the Add dialog with the quality/audio choice appears at once instead of staying behind the browser. In v1.4.3, the app starts with Windows automatically (always on, no toggle) and opens hidden to the tray, so the extension is ready without opening the app.
 
 > All releases are pre-releases for now — a stable release is planned next (see [Roadmap](#roadmap)).
 
@@ -98,7 +98,7 @@ Get the installer for your OS from the [Releases page](https://github.com/Khalid
 
 Engines: aria2, yt-dlp, ffmpeg and Deno (all bundled).
 
-### Coming in v2.0.0 (in final verification — not yet released)
+### New in v2.0.0
 
 - **Study pack (optional, off by default)** — course downloads into week/module folders, Bangla subtitles, transcript clip search, notes skeletons and Anki export; completely invisible until turned on
 - **LAN hostel cache** — a file a friend on the same Wi-Fi already has never touches your data balance
@@ -191,7 +191,7 @@ Please run `npm test` and `npm run build` before submitting. Tests live in `test
 
 ## Roadmap
 
-- **v2.0.0 stable release** — next, once final device verification passes (YouTube download + Facebook one-click checks on the release installer).
+- **v2.0.0 stable release** — shipped 7 December 2026 (689 tests passing, CI green on Windows/Linux/macOS).
 - **Official website + landing page** — live at [getdovira.vercel.app](https://getdovira.vercel.app) with real screenshots and the demo video.
 - **Firefox AMO listing** and a winget package.
 
