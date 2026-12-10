@@ -41,7 +41,7 @@ DOVIRA is a free, open-source AI download manager for Windows, macOS and Linux. 
 
 **Latest release: v2.0.0** (stable, released 7 December 2026 — see the [Releases page](https://github.com/Khalid635/dovira/releases)). Everything in the master plan through v1.4.3 is built and tested — see the [Releases page](https://github.com/Khalid635/dovira/releases) and [CHANGELOG.md](CHANGELOG.md). Highlights of v1.4.1: a separate progress window opens on every download start (filename, size, %, speed, ETA, Pause/Resume/Cancel), and the extension floating button now opens the Add dialog so you pick video quality or Audio (MP3) before downloading. In v1.4.2, clicking the floating button also brings the app window to the front, so the Add dialog with the quality/audio choice appears at once instead of staying behind the browser. In v1.4.3, the app starts with Windows automatically (always on, no toggle) and opens hidden to the tray, so the extension is ready without opening the app.
 
-> All releases are pre-releases for now — a stable release is planned next (see [Roadmap](#roadmap)).
+> v2.0.0 is the first stable release; earlier v1.x builds were pre-releases.
 
 ## Screenshots
 
