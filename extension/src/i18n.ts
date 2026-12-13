@@ -44,13 +44,13 @@ const en = {
   'kind.image': 'Image',
   'empty.noTab': 'No active tab to inspect.',
   'empty.linksBlocked': 'Cannot read links on this page.',
-  'empty.noLinksHint':
-    'No links on this page. Open a page with links or a video, then try again.',
+  'empty.noLinksHint': 'No links on this page. Open a page with links or a video, then try again.',
   'empty.noImagesHint':
     'No images found on this page yet. Scroll or reload the page so images load.',
   'empty.noMedia':
     'No media detected on this page yet. Play a video or reload the page — DOVIRA lists video, audio, and stream links as the page loads them.',
-  'empty.sniffingOff': 'Media sniffing is off. Turn it on in the extension Options to list media on pages.',
+  'empty.sniffingOff':
+    'Media sniffing is off. Turn it on in the extension Options to list media on pages.',
   'empty.cleared': 'Cleared. Reload the page or play media to detect resources again.',
   'meta.segments': '{n} segments',
   'meta.segmentOne': '1 segment',
@@ -112,7 +112,8 @@ const bn: Record<keyof typeof en, string> = {
     'এই পৃষ্ঠায় এখনো কোনো ছবি পাওয়া যায়নি। ছবি লোড হওয়ার জন্য পৃষ্ঠাটি স্ক্রল বা রিলোড করো।',
   'empty.noMedia':
     'এই পৃষ্ঠায় এখনো কোনো মিডিয়া ধরা পড়েনি। একটি ভিডিও চালাও বা পৃষ্ঠাটি রিলোড করো — পৃষ্ঠা লোড হওয়ার সাথে সাথে DOVIRA ভিডিও, অডিও ও স্ট্রিম লিংকের তালিকা বানায়।',
-  'empty.sniffingOff': 'মিডিয়া স্নিফিং বন্ধ আছে। পৃষ্ঠার মিডিয়ার তালিকা পেতে এক্সটেনশনের Options থেকে এটি চালু করো।',
+  'empty.sniffingOff':
+    'মিডিয়া স্নিফিং বন্ধ আছে। পৃষ্ঠার মিডিয়ার তালিকা পেতে এক্সটেনশনের Options থেকে এটি চালু করো।',
   'empty.cleared': 'মুছে ফেলা হয়েছে। আবার রিসোর্স ধরতে পৃষ্ঠাটি রিলোড করো বা মিডিয়া চালাও।',
   'meta.segments': '{n}টি অংশ',
   'meta.segmentOne': '১টি অংশ',
@@ -136,7 +137,11 @@ export function resolveLang(stored: unknown, browserLang: string): ExtLanguage {
   return browserLang.toLowerCase().startsWith('bn') ? 'bn' : 'en'
 }
 
-export function t(lang: ExtLanguage, key: string, params?: Record<string, string | number>): string {
+export function t(
+  lang: ExtLanguage,
+  key: string,
+  params?: Record<string, string | number>
+): string {
   let s = dicts[lang][key] ?? en[key as keyof typeof en] ?? key
   if (params) {
     for (const [k, v] of Object.entries(params)) s = s.replaceAll(`{${k}}`, String(v))

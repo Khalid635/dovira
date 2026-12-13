@@ -301,7 +301,8 @@ async function main(): Promise<void> {
   const sniffedImages = display.filter((r) => r.kind === 'image')
 
   const resourcesTab = document.getElementById('tab-resources') as HTMLButtonElement
-  if (media.length > 0) resourcesTab.textContent = t(LANG, 'tab.resourcesCount', { n: media.length })
+  if (media.length > 0)
+    resourcesTab.textContent = t(LANG, 'tab.resourcesCount', { n: media.length })
 
   const selectedResources = new Set<string>()
   const syncResourcesBtn = (): void => {
@@ -322,11 +323,11 @@ async function main(): Promise<void> {
     if (r.resolution) metaParts.push(r.resolution)
     if (r.size !== null) metaParts.push(formatBytes(r.size))
     if (r.segmentCount > 0)
-    metaParts.push(
-      r.segmentCount === 1
-        ? t(LANG, 'meta.segmentOne')
-        : t(LANG, 'meta.segments', { n: r.segmentCount })
-    )
+      metaParts.push(
+        r.segmentCount === 1
+          ? t(LANG, 'meta.segmentOne')
+          : t(LANG, 'meta.segments', { n: r.segmentCount })
+      )
     metaParts.push(hostOf(r.url))
     resourcesEl.appendChild(
       checkboxRow({

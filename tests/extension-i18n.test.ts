@@ -12,19 +12,25 @@ import ts from 'typescript'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
-function loadI18n() {
+interface I18nModule {
+  resolveLang: (stored: unknown, browserLang: string) => 'en' | 'bn'
+  t: (lang: 'en' | 'bn', key: string, params?: Record<string, string | number>) => string
+  applyDomI18n: (lang: 'en' | 'bn', root: Document) => void
+}
+
+function loadI18n(): I18nModule {
   const source = readFileSync(join(root, 'extension', 'src', 'i18n.ts'), 'utf8')
   const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true
+    },
     fileName: 'i18n.ts'
   })
   const module = { exports: {} as Record<string, unknown> }
   vm.runInNewContext(outputText, { module, exports: module.exports, console, require: () => ({}) })
-  return module.exports as {
-    resolveLang: (stored: unknown, browserLang: string) => 'en' | 'bn'
-    t: (lang: 'en' | 'bn', key: string, params?: Record<string, string | number>) => string
-    applyDomI18n: (lang: 'en' | 'bn', root: Document) => void
-  }
+  return module.exports as I18nModule
 }
 
 test('extension i18n: en and bn dictionaries cover the same keys', () => {
@@ -84,10 +90,12 @@ test('extension i18n: applyDomI18n fills markers and leaves other nodes alone', 
     return out
   }
   const el = (tag: string, attrs: Record<string, string>, text = ''): HTMLElement =>
-    ({ dataset: datasetOf(attrs), textContent: text } as unknown as HTMLElement)
+    ({ dataset: datasetOf(attrs), textContent: text }) as unknown as HTMLElement
   const marked = el('div', { 'data-i18n': 'status.checking' }, 'Checking app…')
   const plain = el('div', {}, 'untouched')
-  const input = el('input', { 'data-i18n-placeholder': 'label.tokenPlaceholder' }) as HTMLInputElement
+  const input = el('input', {
+    'data-i18n-placeholder': 'label.tokenPlaceholder'
+  }) as HTMLInputElement
   ;(input as unknown as { placeholder: string }).placeholder = 'Paste the token from the app'
   const fakeRoot = {
     querySelectorAll: (sel: string) =>
