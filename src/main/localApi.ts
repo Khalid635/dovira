@@ -397,11 +397,14 @@ export class LocalApiServer {
     if (method === 'GET' && path === '/extension-settings') {
       // v1.2.0: the extension syncs its behaviour switches from the app
       // (single source of truth — the options page no longer owns them).
+      // v2.0.1: also carries the UI language so the popup/options pages
+      // match the app's language (#13).
       const s = this.settings.get()
       this.send(res, 200, {
         ok: true,
         floatingButton: s.extensionFloatingButton,
-        interceptDownloads: s.extensionIntercept
+        interceptDownloads: s.extensionIntercept,
+        language: s.language
       })
       return
     }

@@ -2,6 +2,9 @@
 // file is module-scoped — its top-level names cannot collide with the
 // service worker's.
 // chrome.* types come from ./chrome.d.ts (included via tsconfig).
+import { initI18n, t, type ExtLanguage } from './i18n.js'
+
+let LANG: ExtLanguage = 'en'
 export {}
 
 const DEFAULT_API_PORT = 17530
@@ -19,6 +22,7 @@ function setStatus(text: string, ok: boolean | null): void {
 }
 
 async function load(): Promise<void> {
+  LANG = await initI18n(document)
   const items = await chrome.storage.local.get(['token', 'port', 'sniffingEnabled'])
   sniffingEl.checked = items['sniffingEnabled'] !== false
   // Next-level: one-click pairing — the app opens this page as
@@ -33,7 +37,7 @@ async function load(): Promise<void> {
   )
   if (paramToken) {
     await save()
-    setStatus('Paired with the DOVIRA app.', true)
+    setStatus(t(LANG, 'status.paired'), true)
     history.replaceState(null, '', location.pathname)
   }
 }
@@ -48,30 +52,27 @@ async function save(): Promise<void> {
     sniffingEnabled: sniffingEl.checked,
     port: Number.isFinite(port) && port > 0 && port <= 65535 ? Math.floor(port) : DEFAULT_API_PORT
   })
-  setStatus('Saved.', true)
+  setStatus(t(LANG, 'status.saved'), true)
 }
 
 async function test(): Promise<void> {
-  setStatus('Testing…', null)
+  setStatus(t(LANG, 'status.testing'), null)
   try {
     const res = (await chrome.runtime.sendMessage({ type: 'dovira-ping' })) as {
       ok?: boolean
       error?: string
     }
     if (res?.ok) {
-      setStatus('Connected to the DOVIRA app.', true)
+      setStatus(t(LANG, 'status.connectedApp'), true)
     } else if (res?.error === 'unauthorized') {
-      setStatus(
-        'Pairing failed — the token is wrong or missing. Copy the current token from the app.',
-        false
-      )
+      setStatus(t(LANG, 'status.pairingFailed'), false)
     } else if (res?.error === 'app-not-running') {
-      setStatus('DOVIRA app is not running — start the desktop app.', false)
+      setStatus(t(LANG, 'status.appNotRunning'), false)
     } else {
-      setStatus('Could not reach the DOVIRA app.', false)
+      setStatus(t(LANG, 'status.couldNotReach'), false)
     }
   } catch {
-    setStatus('Could not reach the DOVIRA app.', false)
+    setStatus(t(LANG, 'status.couldNotReach'), false)
   }
 }
 
