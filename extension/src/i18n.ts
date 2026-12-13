@@ -116,7 +116,7 @@ const bn: Record<keyof typeof en, string> = {
     'মিডিয়া স্নিফিং বন্ধ আছে। পৃষ্ঠার মিডিয়ার তালিকা পেতে এক্সটেনশনের Options থেকে এটি চালু করো।',
   'empty.cleared': 'মুছে ফেলা হয়েছে। আবার রিসোর্স ধরতে পৃষ্ঠাটি রিলোড করো বা মিডিয়া চালাও।',
   'meta.segments': '{n}টি অংশ',
-  'meta.segmentOne': '১টি অংশ',
+  'meta.segmentOne': '1টি অংশ',
   'label.token': 'পেয়ারিং টোকেন',
   'label.tokenPlaceholder': 'অ্যাপ থেকে টোকেনটি বসাও',
   'label.port': 'লোকাল API পোর্ট',
